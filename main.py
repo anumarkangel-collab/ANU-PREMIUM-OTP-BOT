@@ -43,7 +43,7 @@ CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/").strip(" '\"")
 VOLTXSMS_API_KEY = os.getenv("VOLTXSMS_API_KEY", "").strip(" '\"")
 VOLTXSMS_BASE_URL = os.getenv(
     "VOLTXSMS_BASE_URL",
-    "https://api.2o09.cloud/MXS47FLFX0U/tnevs/@public/api",
+    "https://api.2oo9.cloud/MXS47FLFX0U/tnevs/@public/api",
 ).strip(" '\"")
 
 SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "@anstans").strip(" '\"")
@@ -69,6 +69,7 @@ logging.basicConfig(
 
 # --- Global State & Async Queue ---
 active_allocations = {}
+pending_delete_targets: dict[str, tuple[str, str]] = {}
 seen_messages = set()
 seen_voltx_otp_ids = set()
 seen_console_hits = set()
@@ -918,6 +919,15 @@ def normalize_rid(range_val: str) -> str:
     return digits or re.sub(r"\D", "", raw)
 
 
+def _extract_data_dict(res: object) -> dict:
+    if not isinstance(res, dict):
+        return {}
+    data = res.get("data")
+    if isinstance(data, list) and data and isinstance(data[0], dict):
+        return data[0]
+    return data if isinstance(data, dict) else {}
+
+
 # --- VoltxSMS API Client ---
 
 class VoltxSMSClient:
@@ -938,7 +948,7 @@ class VoltxSMSClient:
         }
         self.client = httpx.AsyncClient(
             follow_redirects=True,
-            timeout=6.0,
+            timeout=8.0,
             limits=httpx.Limits(max_keepalive_connections=50, max_connections=200),
         )
 
@@ -976,12 +986,12 @@ class VoltxSMSClient:
                 headers=self.headers,
                 json=payload,
             )
-            print(f"VoltxSMS getnum Response [{response.status_code}]: {response.text}")
+            logging.info(f"[voltxsms getnum] rid={rid} HTTP {response.status_code}: {response.text[:300]}")
             if response.status_code != 200:
-                return {"meta": {"code": response.status_code, "status": "error"}}
+                return {"meta": {"code": response.status_code, "status": "error", "raw": response.text[:200]}}
             return response.json()
         except Exception as e:
-            print(f"VoltxSMS getnum Exception: {e}")
+            logging.error(f"[voltxsms getnum] Exception: {e}")
             return {"meta": {"code": -500, "status": "error", "error": str(e)}}
 
     async def get_success_otp(self) -> dict:
@@ -1014,6 +1024,10 @@ class VoltxSMSClient:
 
 
 voltxsms_client = VoltxSMSClient(VOLTXSMS_API_KEY, VOLTXSMS_BASE_URL) if VOLTXSMS_API_KEY else None
+if not voltxsms_client:
+    logging.warning("[voltxsms] VOLTXSMS_API_KEY is not set; live VoltxSMS API calls are disabled.")
+else:
+    logging.info(f"[voltxsms] Client initialized with base_url={VOLTXSMS_BASE_URL}")
 
 
 async def _build_live_and_managed_ranges() -> list:
@@ -1085,7 +1099,8 @@ async def _build_live_and_managed_ranges() -> list:
     if voltxsms_client:
         res = await voltxsms_client.get_live_access()
         if voltxsms_client._is_ok(res):
-            fetched_services = (res.get("data") or {}).get("services") or []
+            data_dict = _extract_data_dict(res)
+            fetched_services = data_dict.get("services") or []
             if fetched_services:
                 live_services = fetched_services
                 _liveaccess_cache["voltx_live_services"] = fetched_services
@@ -1184,11 +1199,13 @@ async def build_channel_keyboard(bot, otp_code: str, include_bot_button: bool = 
     ])
 
 
-async def auto_delete_allocation_message(context: ContextTypes.DEFAULT_TYPE, chat_id: int, message_id: int, alloc_key: str):
-    """Waits 15 minutes (900 seconds) and deletes the message if no OTP arrived."""
+async def auto_delete_allocation_message(context: ContextTypes.DEFAULT_TYPE, chat_id: int, message_id: int, alloc_keys: list[str]):
+    """Waits 15 minutes (900 seconds) and removes allocations + deletes the message if still active."""
     await asyncio.sleep(900)
-    if alloc_key in active_allocations:
-        active_allocations.pop(alloc_key, None)
+    remaining_active = [k for k in alloc_keys if k in active_allocations]
+    if remaining_active:
+        for k in remaining_active:
+            active_allocations.pop(k, None)
         try:
             await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
         except Exception as e:
@@ -1545,10 +1562,11 @@ async def global_voltxsms_poller(app):
     """Polls VoltxSMS /success-otp endpoint and dispatches OTPs for numbers allocated to this bot/user."""
     while True:
         try:
-            if voltxsms_client and active_allocations:
+            if voltxsms_client:
                 res = await voltxsms_client.get_success_otp()
                 if voltxsms_client._is_ok(res):
-                    otps = (res.get("data") or {}).get("otps") or []
+                    data_dict = _extract_data_dict(res)
+                    otps = data_dict.get("otps") or []
                     for item in otps:
                         if not isinstance(item, dict):
                             continue
@@ -1558,13 +1576,16 @@ async def global_voltxsms_poller(app):
                                 seen_voltx_otp_ids.clear()
                             if otp_id in seen_voltx_otp_ids:
                                 continue
+                            seen_voltx_otp_ids.add(otp_id)
+
+                        if not active_allocations:
+                            continue
 
                         raw_num = str(item.get("number") or "").strip()
                         target_num = raw_num if raw_num.startswith("+") else (f"+{raw_num}" if raw_num else "")
                         msg_text = str(item.get("message") or "")
                         otp_code = extract_code(msg_text)
 
-                        matched_any = False
                         for alloc_key, info in list(active_allocations.items()):
                             alloc_num = str(info.get("number") or "")
                             if alloc_num and (
@@ -1574,14 +1595,10 @@ async def global_voltxsms_poller(app):
                                 sender = str(info.get("service") or "OTP")
                                 await dispatch_otp(app, info, target_num or alloc_num, otp_code, sender, msg_text)
                                 active_allocations.pop(alloc_key, None)
-                                matched_any = True
-
-                        if otp_id and matched_any:
-                            seen_voltx_otp_ids.add(otp_id)
         except Exception as e:
             logging.error(f"Error in VoltxSMS poller: {e}")
 
-        await asyncio.sleep(3.0)
+        await asyncio.sleep(5.0)
 
 
 async def fake_sms_generator_loop(app):
@@ -1772,23 +1789,30 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             await query.edit_message_text("❌ No active ranges found to delete.")
             return
 
-        keyboard = [
-            [InlineKeyboardButton(f"❌ Delete {r['flag']} {r['service']} ({r['range']}) 🔴", callback_data=f"admin_del_{r['service']}_{r['range']}")]
-            for r in managed_ranges
-        ]
+        keyboard = []
+        for idx, r in enumerate(managed_ranges):
+            del_token = f"del_{idx}_{int(time.monotonic() * 1000)}"
+            pending_delete_targets[del_token] = (str(r["service"]), str(r["range"]))
+            keyboard.append([
+                InlineKeyboardButton(
+                    f"❌ Delete {r['flag']} {r['service']} ({r['range']}) 🔴",
+                    callback_data=f"admin_del_{del_token}",
+                )
+            ])
         keyboard.append([InlineKeyboardButton("🔙 Back", callback_data=f"admin_prov_{prov}")])
         await query.edit_message_text("🗑 **Select range to delete:**", reply_markup=InlineKeyboardMarkup(keyboard))
 
     elif data.startswith("admin_del_"):
-        parts = data.replace("admin_del_", "").split("_", 1)
-        if len(parts) == 2:
-            srv_to_del, range_to_del = parts[0], parts[1]
+        del_token = data.replace("admin_del_", "", 1)
+        target = pending_delete_targets.pop(del_token, None)
+        if target:
+            srv_to_del, range_to_del = target
             await asyncio.to_thread(db_delete_specific_range, range_to_del, srv_to_del)
             invalidate_liveaccess_cache()
             await query.answer(f"Deleted {srv_to_del} range {range_to_del}", show_alert=True)
             await query.edit_message_text(f"✅ **Range `{range_to_del}` for service `{srv_to_del}` deleted.**", parse_mode="Markdown")
         else:
-            await query.answer("Invalid delete target.", show_alert=True)
+            await query.answer("Delete target expired or invalid.", show_alert=True)
 
     elif data == "admin_toggle_fake":
         fake_otp_settings["enabled"] = not fake_otp_settings["enabled"]
@@ -1816,9 +1840,7 @@ async def _allocate_single_voltx_number(range_val: str) -> tuple[str, str, str |
         return None
     res = await voltxsms_client.get_number(range_val=range_val)
     if voltxsms_client._is_ok(res):
-        row = res.get("data")
-        if isinstance(row, list) and row:
-            row = row[0]
+        row = _extract_data_dict(res)
         if isinstance(row, dict):
             num_val = (
                 row.get("full_number")
@@ -1919,10 +1941,10 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
         seen_nums = set()
         for entry in raw_allocs:
             if entry:
-                alloc_key, num_val, row_country = entry
+                _, num_val, row_country = entry
                 if num_val and num_val not in seen_nums:
                     seen_nums.add(num_val)
-                    allocated_results.append((alloc_key, num_val, row_country))
+                    allocated_results.append((num_val, num_val, row_country))
 
         if allocated_results:
             first_entry = allocated_results[0]
@@ -1931,14 +1953,17 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
 
             rand_fname, rand_lname = generate_random_english_name()
             number_copy_buttons = []
+            created_alloc_keys = []
 
-            for alloc_key, allocated_num, row_country in allocated_results:
-                if alloc_key and allocated_num:
+            for idx, (_, allocated_num, row_country) in enumerate(allocated_results):
+                if allocated_num:
+                    unique_alloc_key = f"{allocated_num}#{idx}#{int(time.monotonic() * 1000)}"
+                    created_alloc_keys.append(unique_alloc_key)
                     num_c_name, num_flag = auto_detect_country_and_flag(
                         row_country if row_country else final_country_name,
                         allocated_num,
                     )
-                    active_allocations[alloc_key] = {
+                    active_allocations[unique_alloc_key] = {
                         "chat_id": chat_id,
                         "country": num_c_name,
                         "flag": num_flag,
@@ -1972,7 +1997,7 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
                     context=context,
                     chat_id=chat_id,
                     message_id=allocated_msg.message_id,
-                    alloc_key=first_entry[0]
+                    alloc_keys=created_alloc_keys,
                 )
             )
         else:
@@ -2173,7 +2198,8 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
             return
         res = await voltxsms_client.get_console()
         if voltxsms_client._is_ok(res):
-            hits = ((res.get("data") or {}).get("hits") or [])[:10]
+            data_dict = _extract_data_dict(res)
+            hits = (data_dict.get("hits") or [])[:10]
             if hits:
                 lines = []
                 for h in hits:
@@ -2196,7 +2222,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
         await update.message.reply_text(f"🎁 **Referral Link:**\n🔗 `https://t.me/{bot_username}?start={user_chat_id}`", parse_mode="Markdown")
 
     elif "My Profile" in text:
-        user_nums = [info.get("number") for n, info in active_allocations.items() if info["chat_id"] == user_chat_id]
+        user_nums = [info.get("number") for _, info in active_allocations.items() if info["chat_id"] == user_chat_id]
         nums_text = "\n".join([f"• `{num}`" for num in user_nums]) if user_nums else "None"
         await update.message.reply_text(f"👤 **User Profile**\n\n🆔 ID: `{user_chat_id}`\n📱 Active Numbers:\n{nums_text}", parse_mode="Markdown")
 
