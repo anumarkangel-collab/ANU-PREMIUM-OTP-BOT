@@ -7,6 +7,7 @@ import json
 import time
 import pyotp
 import httpx
+from typing import Any
 from keep_alive import keep_alive
 from supabase import create_client, Client
 from telegram import (
@@ -45,6 +46,7 @@ ZEBRASMS_BASE_URL = os.getenv("ZEBRASMS_BASE_URL", "https://api.zebrasms.com/api
 
 MKNETWORK_API_KEY = os.getenv("MKNETWORK_API_KEY", "").strip(" '\"")
 MKNETWORK_BASE_URL = os.getenv("MKNETWORK_BASE_URL", "https://mknetworkbd.com/api/v3/public").strip(" '\"")
+
 # VoltxSMS Public API v2009 Configuration
 VOLTXSMS_API_KEY = os.getenv("VOLTXSMS_API_KEY", "").strip(" '\"")
 VOLTXSMS_BASE_URL = os.getenv(
@@ -114,6 +116,34 @@ _liveaccess_lock = asyncio.Lock()
 DEFAULT_RANGES_ZEBRA = [
     {"service": "WhatsApp", "country": "Ivory Coast", "flag": "🇨🇮", "range": "22501XXX", "provider": "zebrasms"},
 ]
+
+# In-memory fallback when Supabase is not configured or table is empty
+_memory_managed_ranges: list[dict] = []
+
+# --- Payload & Range Normalization Helpers ---
+
+def _extract_data_dict(payload: Any) -> dict:
+    """Safely extract a dict payload from provider API responses."""
+    if isinstance(payload, dict):
+        for key in ("data", "result", "payload", "items"):
+            nested = payload.get(key)
+            if isinstance(nested, dict):
+                return nested
+        return payload
+    return {}
+
+
+def normalize_rid(range_val: str) -> str:
+    """Strips mask characters like X/x and non-digits to build a VoltxSMS rid."""
+    cleaned = re.sub(r"[xX*]", "", str(range_val or ""))
+    digits = re.sub(r"\D", "", cleaned)
+    return digits or re.sub(r"\D", "", str(range_val or ""))
+
+
+def invalidate_liveaccess_cache() -> None:
+    """Forces the next range lookup to rebuild from live + managed sources."""
+    _liveaccess_cache["updated_at"] = 0.0
+
 
 # --- Social Media Sender ID Filter ---
 BLOCKED_NON_SOCIAL_SENDERS = {
@@ -534,6 +564,136 @@ def db_add_group(chat_id: int):
         logging.debug(f"Group table upsert skipped/failed: {e}")
 
 
+def db_get_all_groups() -> list[int]:
+    """Retrieve tracked group chat IDs from memory and Supabase."""
+    group_ids: set[int] = set(known_group_ids)
+    if supabase:
+        try:
+            response = supabase.table("groups").select("chat_id").execute()
+            for row in (response.data or []):
+                gid = row.get("chat_id")
+                if gid is not None:
+                    group_ids.add(int(gid))
+        except Exception as e:
+            logging.debug(f"Group table select skipped/failed: {e}")
+    return list(group_ids)
+
+
+def db_get_managed_ranges(provider: str | None = None) -> list[dict]:
+    """Retrieve saved managed ranges from Supabase (or in-memory fallback)."""
+    rows: list[dict] = []
+    if supabase:
+        try:
+            query = supabase.table("managed_ranges").select("*")
+            if provider:
+                query = query.eq("provider", provider)
+            resp = query.execute()
+            rows = list(resp.data or [])
+        except Exception as e:
+            logging.debug(f"managed_ranges select failed: {e}")
+
+    if not rows and _memory_managed_ranges:
+        rows = [
+            r for r in _memory_managed_ranges
+            if not provider or r.get("provider") == provider
+        ]
+    return rows
+
+
+def db_get_all_managed_ranges() -> list[dict]:
+    """Retrieve all managed ranges across providers."""
+    return db_get_managed_ranges(provider=None)
+
+
+def db_add_managed_range(
+    service: str,
+    country: str,
+    flag: str,
+    range_val: str,
+    provider: str = "zebrasms",
+) -> bool:
+    """Persist a managed range in Supabase and in-memory fallback."""
+    entry = {
+        "service": (service or "").strip(),
+        "country": (country or "").strip(),
+        "flag": (flag or "🌐").strip(),
+        "range": (range_val or "").strip(),
+        "provider": (provider or "zebrasms").strip(),
+    }
+    if not entry["service"] or not entry["range"]:
+        return False
+
+    _memory_managed_ranges[:] = [
+        r for r in _memory_managed_ranges
+        if not (
+            r.get("service") == entry["service"]
+            and r.get("range") == entry["range"]
+            and r.get("provider") == entry["provider"]
+        )
+    ]
+    _memory_managed_ranges.append(entry)
+
+    if supabase:
+        try:
+            supabase.table("managed_ranges").upsert(
+                entry,
+                on_conflict="service,range,provider",
+            ).execute()
+        except Exception as e:
+            logging.warning(f"Supabase managed_ranges upsert failed (using memory fallback): {e}")
+    return True
+
+
+def db_delete_specific_range(range_val: str, service: str | None = None) -> None:
+    """Deletes a specific range (and optional service) from DB and fallback."""
+    _memory_managed_ranges[:] = [
+        r for r in _memory_managed_ranges
+        if not (r.get("range") == range_val and (not service or r.get("service") == service))
+    ]
+    if supabase:
+        try:
+            q = supabase.table("managed_ranges").delete().eq("range", range_val)
+            if service:
+                q = q.eq("service", service)
+            q.execute()
+        except Exception as e:
+            logging.warning(f"Supabase managed_ranges delete failed: {e}")
+
+
+def db_clear_managed_ranges(provider: str | None = None) -> None:
+    """Clears managed ranges for a provider or all providers."""
+    if provider:
+        _memory_managed_ranges[:] = [r for r in _memory_managed_ranges if r.get("provider") != provider]
+    else:
+        _memory_managed_ranges.clear()
+
+    if supabase:
+        try:
+            q = supabase.table("managed_ranges").delete()
+            if provider:
+                q = q.eq("provider", provider)
+            else:
+                q = q.neq("id", 0)
+            q.execute()
+        except Exception as e:
+            logging.warning(f"Supabase managed_ranges clear failed: {e}")
+
+
+def find_matching_db_range(phone_number: str, db_ranges: list[dict]) -> dict | None:
+    """Finds a saved DB range matching the prefix digits of a target phone number."""
+    digits = re.sub(r"\D", "", phone_number or "")
+    if not digits or not db_ranges:
+        return None
+    best_match = None
+    best_len = 0
+    for r in db_ranges:
+        prefix = re.sub(r"\D", "", str(r.get("range") or ""))
+        if prefix and digits.startswith(prefix) and len(prefix) > best_len:
+            best_match = r
+            best_len = len(prefix)
+    return best_match
+
+
 # Display service token registry so callback_data stays compact and unambiguous across providers
 _display_service_registry: dict[str, dict] = {}
 
@@ -938,7 +1098,6 @@ zebrasms_client = ZebraSMSClient(ZEBRASMS_API_KEY) if ZEBRASMS_API_KEY else None
 mknetwork_client = MKNetworkClient(MKNETWORK_API_KEY) if MKNETWORK_API_KEY else None
 
 
-
 class VoltxSMSClient:
     """
     Client for VoltxSMS Public API (token-authenticated JSON endpoints):
@@ -1037,7 +1196,6 @@ if not voltxsms_client:
     logging.warning("[voltxsms] VOLTXSMS_API_KEY is not set; live VoltxSMS API calls are disabled.")
 else:
     logging.info(f"[voltxsms] Client initialized with base_url={VOLTXSMS_BASE_URL}")
-
 
 
 async def _build_live_and_managed_ranges() -> list:
@@ -1269,6 +1427,18 @@ async def get_live_and_managed_ranges(force_refresh: bool = False) -> list:
             return _liveaccess_cache["ranges"]
         return fresh
 
+
+async def liveaccess_auto_refresh_loop(interval_seconds: float = LIVEACCESS_REFRESH_INTERVAL_SECONDS) -> None:
+    """Periodically refreshes live + managed ranges in the background."""
+    while True:
+        try:
+            await asyncio.sleep(interval_seconds)
+            await get_live_and_managed_ranges(force_refresh=True)
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logging.error(f"Error in liveaccess_auto_refresh_loop: {exc}")
+            await asyncio.sleep(interval_seconds)
 
 
 def _register_service_token(raw_service: str, provider: str) -> str:
@@ -1576,6 +1746,7 @@ async def cmd_test_sms(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     )
 
+
 async def forward_otp_to_groups(
     app,
     target_number: str,
@@ -1585,7 +1756,7 @@ async def forward_otp_to_groups(
     otp_code: str,
     msg_text: str,
 ):
-    """Forwards received OTPs to tracked/configured groups in a clean table-like monospace layout matching the screenshot."""
+    """Forwards received OTPs to tracked/configured groups in a clean table-like monospace layout."""
     group_chats: list[int] = []
     seen_groups: set[int] = set()
 
@@ -1604,7 +1775,6 @@ async def forward_otp_to_groups(
     code_label = str(otp_code or "").strip()
     sms_body = (msg_text or "").strip()
 
-    # Align labels & values in a monospace table block so it renders cleanly on mobile Telegram
     col1_w = 8
     table_lines = [
         f"» {'NUMBER':<{col1_w}} | {masked_num}",
@@ -1665,7 +1835,6 @@ async def dispatch_consumer_loop(app):
             user_chat_id = allocation_info["chat_id"]
             country_name = allocation_info["country"]
             flag_icon = allocation_info["flag"]
-            user_fname = allocation_info.get("first_name", "User")
 
             dm_text = f"📱 `{target_number}`"
 
@@ -1872,8 +2041,6 @@ async def global_voltxsms_poller(app):
         await asyncio.sleep(5.0)
 
 
-
-
 async def fake_sms_generator_loop(app):
     while True:
         try:
@@ -2070,7 +2237,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             for r in managed_ranges
         ]
         keyboard.append([InlineKeyboardButton("🔙 Back", callback_data=f"admin_prov_{prov}")])
-        await query.edit_message_text(f"🗑 **Select range to delete:**", reply_markup=InlineKeyboardMarkup(keyboard))
+        await query.edit_message_text("🗑 **Select range to delete:**", reply_markup=InlineKeyboardMarkup(keyboard))
 
     elif data.startswith("admin_del_"):
         parts = data.replace("admin_del_", "").split("_", 1)
@@ -2231,9 +2398,11 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
 
             rand_fname, rand_lname = generate_random_english_name()
             number_copy_buttons = []
+            allocated_keys = []
 
             for alloc_key, allocated_num, row_country, req_id in allocated_results:
                 if alloc_key and allocated_num:
+                    allocated_keys.append(alloc_key)
                     num_c_name, num_flag = auto_detect_country_and_flag(
                         row_country if row_country else final_country_name,
                         allocated_num,
@@ -2273,7 +2442,7 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
                     context=context,
                     chat_id=chat_id,
                     message_id=allocated_msg.message_id,
-                    alloc_key=first_entry[0]
+                    alloc_keys=allocated_keys,
                 )
             )
         else:
@@ -2282,7 +2451,7 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
                 [InlineKeyboardButton("🔙 Back to Services", callback_data="back_to_services")]
             ])
             await loading_msg.edit_text(
-                f"❌ **Out of stock or API error hit.** Tap below to try again or choose another service.",
+                "❌ **Out of stock or API error hit.** Tap below to try again or choose another service.",
                 parse_mode="Markdown",
                 reply_markup=fallback_keyboard
             )
