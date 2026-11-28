@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import random
+import json
 import time
 import pyotp
 import httpx
@@ -39,6 +40,11 @@ CHANNEL_CHAT_ID = int(_channel_raw) if _channel_raw.lstrip("-").isdigit() else 0
 
 CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/").strip(" '\"")
 
+ZEBRASMS_API_KEY = os.getenv("ZEBRASMS_API_KEY", "Q32FDUSCCGF").strip(" '\"")
+ZEBRASMS_BASE_URL = os.getenv("ZEBRASMS_BASE_URL", "https://api.zebrasms.com/api/v1").strip(" '\"")
+
+MKNETWORK_API_KEY = os.getenv("MKNETWORK_API_KEY", "").strip(" '\"")
+MKNETWORK_BASE_URL = os.getenv("MKNETWORK_BASE_URL", "https://mknetworkbd.com/api/v3/public").strip(" '\"")
 # VoltxSMS Public API v2009 Configuration
 VOLTXSMS_API_KEY = os.getenv("VOLTXSMS_API_KEY", "").strip(" '\"")
 VOLTXSMS_BASE_URL = os.getenv(
@@ -69,10 +75,10 @@ logging.basicConfig(
 
 # --- Global State & Async Queue ---
 active_allocations = {}
-pending_delete_targets: dict[str, tuple[str, str]] = {}
 seen_messages = set()
+pending_delete_targets: dict[str, tuple[str, str]] = {}
+seen_mk_sms_ids = set()
 seen_voltx_otp_ids = set()
-seen_console_hits = set()
 MAX_SEEN_SIZE = 5000
 
 # 30-minute per-country broadcast state for DB-saved ranges
@@ -97,14 +103,16 @@ LIVEACCESS_CACHE_TTL_SECONDS = 45.0
 LIVEACCESS_REFRESH_INTERVAL_SECONDS = 30.0
 _liveaccess_cache = {
     "ranges": [],
+    "zebra_live_rows": [],
+    "mk_access_items": [],
     "voltx_live_services": [],
     "updated_at": 0.0,
 }
 _liveaccess_lock = asyncio.Lock()
 
-# Fallback default ranges for VoltxSMS
-DEFAULT_RANGES_VOLTX = [
-    {"service": "WhatsApp", "country": "Ivory Coast", "flag": "🇨🇮", "range": "22501XXX", "provider": "voltxsms"},
+# Fallback default ranges for ZebraSMS
+DEFAULT_RANGES_ZEBRA = [
+    {"service": "WhatsApp", "country": "Ivory Coast", "flag": "🇨🇮", "range": "22501XXX", "provider": "zebrasms"},
 ]
 
 # --- Social Media Sender ID Filter ---
@@ -526,121 +534,8 @@ def db_add_group(chat_id: int):
         logging.debug(f"Group table upsert skipped/failed: {e}")
 
 
-def db_get_all_groups() -> list[int]:
-    """Retrieve all known group chat IDs."""
-    groups = set(known_group_ids)
-    if CHANNEL_CHAT_ID and CHANNEL_CHAT_ID < 0:
-        groups.discard(CHANNEL_CHAT_ID)
-    if supabase:
-        try:
-            response = supabase.table("groups").select("chat_id").execute()
-            if response.data:
-                for row in response.data:
-                    if row.get("chat_id"):
-                        groups.add(int(row["chat_id"]))
-        except Exception as e:
-            logging.debug(f"Group table select skipped/failed: {e}")
-    return list(groups)
-
-
-def db_get_managed_ranges(provider: str = None) -> list:
-    if not supabase:
-        if provider:
-            return [r for r in DEFAULT_RANGES_VOLTX if r.get("provider", "voltxsms") == provider]
-        return list(DEFAULT_RANGES_VOLTX)
-    try:
-        query = supabase.table("managed_ranges_zebra").select("*")
-        if provider:
-            query = query.eq("provider", provider)
-        response = query.execute()
-        return response.data if response.data else []
-    except Exception as e:
-        logging.error(f"Error fetching ranges from Supabase: {e}")
-        return []
-
-
-def db_get_all_managed_ranges() -> list:
-    """Retrieve all managed ranges across providers."""
-    if not supabase:
-        return list(DEFAULT_RANGES_VOLTX)
-    try:
-        response = supabase.table("managed_ranges_zebra").select("*").execute()
-        return response.data if response.data else []
-    except Exception as e:
-        logging.error(f"Error fetching all ranges from Supabase: {e}")
-        return []
-
-
-def db_add_managed_range(service: str, country: str, flag: str, range_val: str, provider: str) -> bool:
-    if not supabase:
-        DEFAULT_RANGES_VOLTX.append({
-            "service": service,
-            "country": country,
-            "flag": flag,
-            "range": range_val,
-            "provider": provider,
-        })
-        return True
-    try:
-        data = {
-            "service": service,
-            "country": country,
-            "flag": flag,
-            "range": range_val,
-            "provider": provider,
-        }
-        supabase.table("managed_ranges_zebra").upsert(data, on_conflict="service, range").execute()
-        return True
-    except Exception as e:
-        logging.error(f"Error inserting range to Supabase: {e}")
-        return False
-
-
-def db_delete_specific_range(range_val: str, service: str = None):
-    if not supabase:
-        DEFAULT_RANGES_VOLTX[:] = [
-            r for r in DEFAULT_RANGES_VOLTX
-            if not (r.get("range") == range_val and (not service or r.get("service") == service))
-        ]
-        return
-    try:
-        query = supabase.table("managed_ranges_zebra").delete().eq("range", range_val)
-        if service:
-            query = query.eq("service", service)
-        query.execute()
-    except Exception as e:
-        logging.error(f"Error deleting range from Supabase: {e}")
-
-
-def db_clear_managed_ranges(provider: str):
-    if not supabase:
-        DEFAULT_RANGES_VOLTX[:] = [
-            r for r in DEFAULT_RANGES_VOLTX if r.get("provider", "voltxsms") != provider
-        ]
-        return
-    try:
-        supabase.table("managed_ranges_zebra").delete().eq("provider", provider).execute()
-    except Exception as e:
-        logging.error(f"Error clearing ranges from Supabase: {e}")
-
-
-def invalidate_liveaccess_cache():
-    """Force immediate re-merge on the next range lookup without discarding last good live rows."""
-    _liveaccess_cache["updated_at"] = 0.0
-
-
-def find_matching_db_range(phone_number: str, db_ranges: list[dict]) -> dict | None:
-    """Checks whether an incoming phone number matches a range saved in the database."""
-    target_digits = re.sub(r"\D", "", phone_number or "")
-    if not target_digits:
-        return None
-    for row in db_ranges:
-        rng_raw = (row.get("range") or "").strip()
-        prefix_digits = re.sub(r"\D", "", rng_raw)
-        if prefix_digits and target_digits.startswith(prefix_digits):
-            return row
-    return None
-
+# Display service token registry so callback_data stays compact and unambiguous across providers
+_display_service_registry: dict[str, dict] = {}
 
 # --- Comprehensive World Country & Flag Map ---
 COUNTRY_FLAG_MAP = {
@@ -911,24 +806,138 @@ def extract_code(message_text: str) -> str:
     return match.group(0) if match else "No code found"
 
 
-def normalize_rid(range_val: str) -> str:
-    """VoltxSMS expects rid as range digits WITHOUT trailing XXX (e.g., 22501XXX -> 22501)."""
-    raw = (range_val or "").strip()
-    no_xxx = re.sub(r"x+$", "", raw, flags=re.IGNORECASE)
-    digits = re.sub(r"\D", "", no_xxx)
-    return digits or re.sub(r"\D", "", raw)
+# --- ZebraSMS API Client ---
+
+class ZebraSMSClient:
+    def __init__(self, api_key: str):
+        self.base_url = ZEBRASMS_BASE_URL.rstrip("/")
+        self.headers = {
+            "MAuth": api_key,
+            "Content-Type": "application/json",
+        }
+        self.client = httpx.AsyncClient(
+            follow_redirects=True,
+            timeout=5.0,
+            limits=httpx.Limits(max_keepalive_connections=50, max_connections=200)
+        )
+
+    async def get_live_access(self, sender: str = None) -> dict:
+        try:
+            params = {"sender": sender} if sender else {}
+            response = await self.client.get(
+                f"{self.base_url}/publicapi/liveaccess",
+                headers=self.headers,
+                params=params,
+            )
+            if response.status_code != 200:
+                logging.warning(f"[zebrasms liveaccess] HTTP {response.status_code}: {response.text[:200]}")
+                return {"meta": {"code": -500, "error": f"HTTP {response.status_code}"}}
+            data = response.json()
+            if not isinstance(data, dict) or data.get("meta", {}).get("code") != 0:
+                logging.warning(f"[zebrasms liveaccess] Non-zero meta: {data}")
+            return data
+        except Exception as e:
+            logging.error(f"[zebrasms liveaccess] Request error: {e}")
+            return {"meta": {"code": -500, "error": str(e)}}
+
+    async def get_number(self, range_val: str) -> dict:
+        try:
+            payload = {"range": range_val}
+            response = await self.client.post(
+                f"{self.base_url}/publicapi/getnum",
+                headers=self.headers,
+                json=payload,
+            )
+            print(f"ZebraSMS getnum Response [{response.status_code}]: {response.text}")
+            if response.status_code != 200:
+                return {"meta": {"code": -500, "error": f"HTTP {response.status_code}"}}
+            return response.json()
+        except Exception as e:
+            print(f"ZebraSMS getnum Exception: {e}")
+            return {"meta": {"code": -500, "error": str(e)}}
+
+    async def get_updates(self) -> dict:
+        try:
+            response = await self.client.get(
+                f"{self.base_url}/publicapi/getupdate",
+                headers=self.headers,
+            )
+            if response.status_code != 200:
+                return {"meta": {"code": -500, "error": f"HTTP {response.status_code}"}}
+            return response.json()
+        except Exception as e:
+            return {"meta": {"code": -500, "error": str(e)}}
 
 
-def _extract_data_dict(res: object) -> dict:
-    if not isinstance(res, dict):
-        return {}
-    data = res.get("data")
-    if isinstance(data, list) and data and isinstance(data[0], dict):
-        return data[0]
-    return data if isinstance(data, dict) else {}
+# --- MK Network API v3 Client ---
+
+class MKNetworkClient:
+    def __init__(self, api_key: str):
+        self.base_url = MKNETWORK_BASE_URL.rstrip("/")
+        self.headers = {
+            "mknetwork-key": api_key,
+            "Content-Type": "application/json",
+        }
+        self.client = httpx.AsyncClient(
+            follow_redirects=True,
+            timeout=6.0,
+            limits=httpx.Limits(max_keepalive_connections=50, max_connections=200),
+        )
+
+    async def get_access_list(self, limit: int = 200, offset: int = 0) -> dict:
+        try:
+            response = await self.client.get(
+                f"{self.base_url}/access_list",
+                headers=self.headers,
+                params={"limit": limit, "offset": offset},
+            )
+            if response.status_code != 200:
+                logging.warning(f"[mknetwork access_list] HTTP {response.status_code}: {response.text[:200]}")
+                return {"meta": {"code": response.status_code, "status": "error"}}
+            return response.json()
+        except Exception as e:
+            logging.error(f"[mknetwork access_list] Request error: {e}")
+            return {"meta": {"code": -500, "status": "error", "error": str(e)}}
+
+    async def get_number(self, range_val: str) -> dict:
+        try:
+            payload = {"range": range_val}
+            response = await self.client.post(
+                f"{self.base_url}/getnum/number",
+                headers=self.headers,
+                json=payload,
+            )
+            print(f"MKNetwork getnum Response [{response.status_code}]: {response.text}")
+            if response.status_code != 200:
+                return {"meta": {"code": response.status_code, "status": "error"}}
+            return response.json()
+        except Exception as e:
+            print(f"MKNetwork getnum Exception: {e}")
+            return {"meta": {"code": -500, "status": "error", "error": str(e)}}
+
+    async def check_status(self, request_ids: list[int]) -> dict:
+        if not request_ids:
+            return {"meta": {"code": 200, "status": "success"}, "data": {"results": []}}
+        try:
+            payload = {"request_ids": request_ids[:100]}
+            response = await self.client.post(
+                f"{self.base_url}/check/status",
+                headers=self.headers,
+                json=payload,
+            )
+            if response.status_code != 200:
+                logging.warning(f"[mknetwork check/status] HTTP {response.status_code}: {response.text[:200]}")
+                return {"meta": {"code": response.status_code, "status": "error"}}
+            return response.json()
+        except Exception as e:
+            logging.error(f"[mknetwork check/status] Request error: {e}")
+            return {"meta": {"code": -500, "status": "error", "error": str(e)}}
 
 
-# --- VoltxSMS API Client ---
+zebrasms_client = ZebraSMSClient(ZEBRASMS_API_KEY) if ZEBRASMS_API_KEY else None
+mknetwork_client = MKNetworkClient(MKNETWORK_API_KEY) if MKNETWORK_API_KEY else None
+
+
 
 class VoltxSMSClient:
     """
@@ -1030,17 +1039,18 @@ else:
     logging.info(f"[voltxsms] Client initialized with base_url={VOLTXSMS_BASE_URL}")
 
 
+
 async def _build_live_and_managed_ranges() -> list:
     """
-    Combines saved DB/fallback ranges with live ranges from VoltxSMS /liveaccess:
+    Combines saved DB/fallback ranges with live ranges from ZebraSMS, MK Network v3, and VoltxSMS:
     - Keeps both DB managed ranges and live auto-ranges without DB ranges starving live slots.
-    - Retains last known live services if a single API poll fails or returns empty.
-    - Keeps exact sender/service casing.
-    - Ignores duplicate ranges for the same service.
-    - Caps live auto-ranges at 10 per service while keeping saved DB ranges visible.
+    - Retains last known live rows/services if a single API poll fails or returns empty.
+    - Keeps exact sender casing (does not combine 'FACEBOOK' and 'Facebook').
+    - Ignores duplicate ranges for the same sender + provider.
+    - Caps live auto-ranges at 10 per sender + provider while keeping saved DB ranges visible.
     """
-    per_sender_ranges = {}
-    per_sender_seen = {}
+    per_key_ranges: dict[tuple[str, str], list[dict]] = {}
+    per_key_seen: dict[tuple[str, str], set[str]] = {}
 
     def add_range_entry(
         srv: str,
@@ -1053,30 +1063,32 @@ async def _build_live_and_managed_ranges() -> list:
     ) -> bool:
         srv_clean = (srv or "").strip()
         rng_clean = (rng or "").strip()
+        prov_clean = (provider or "zebrasms").strip()
         if not srv_clean or not rng_clean:
             return False
         if not from_db and not is_allowed_social_sender(srv_clean):
             return False
 
-        per_sender_ranges.setdefault(srv_clean, [])
-        per_sender_seen.setdefault(srv_clean, set())
+        bucket_key = (srv_clean, prov_clean)
+        per_key_ranges.setdefault(bucket_key, [])
+        per_key_seen.setdefault(bucket_key, set())
 
-        if rng_clean in per_sender_seen[srv_clean]:
+        if rng_clean in per_key_seen[bucket_key]:
             return False
 
         if enforce_cap:
-            live_count = sum(1 for item in per_sender_ranges[srv_clean] if not item.get("from_db"))
+            live_count = sum(1 for item in per_key_ranges[bucket_key] if not item.get("from_db"))
             if live_count >= 10:
                 return False
 
         c_name, detected_flag = auto_detect_country_and_flag(country, rng_clean)
-        per_sender_seen[srv_clean].add(rng_clean)
-        per_sender_ranges[srv_clean].append({
+        per_key_seen[bucket_key].add(rng_clean)
+        per_key_ranges[bucket_key].append({
             "service": srv_clean,
             "country": c_name,
             "flag": flag if flag and flag != "🌐" else detected_flag,
             "range": rng_clean,
-            "provider": provider or "voltxsms",
+            "provider": prov_clean,
             "from_db": from_db,
         })
         return True
@@ -1089,28 +1101,111 @@ async def _build_live_and_managed_ranges() -> list:
             rng=r.get("range", ""),
             country=r.get("country", ""),
             flag=r.get("flag", ""),
-            provider=r.get("provider", "voltxsms"),
+            provider=r.get("provider", "zebrasms"),
             from_db=True,
             enforce_cap=False,
         )
 
-    # 2. Fetch live ranges from VoltxSMS (/liveaccess) -> data.services[].{sid, ranges}
-    live_services = list(_liveaccess_cache.get("voltx_live_services") or [])
-    if voltxsms_client:
-        res = await voltxsms_client.get_live_access()
-        if voltxsms_client._is_ok(res):
-            data_dict = _extract_data_dict(res)
-            fetched_services = data_dict.get("services") or []
-            if fetched_services:
-                live_services = fetched_services
-                _liveaccess_cache["voltx_live_services"] = fetched_services
-            elif live_services:
-                logging.warning("[voltxsms liveaccess] Empty services returned; preserving previous live ranges.")
-        elif live_services:
-            logging.warning("[voltxsms liveaccess] API error/rate-limit; preserving previous live ranges.")
+    # 2. Fetch live ranges from ZebraSMS (/publicapi/liveaccess)
+    zebra_live_rows = list(_liveaccess_cache.get("zebra_live_rows") or [])
+    if zebrasms_client:
+        res = await zebrasms_client.get_live_access()
+        if isinstance(res, dict) and res.get("meta", {}).get("code") == 0:
+            fetched_rows = res.get("data", {}).get("rows", []) or []
+            if fetched_rows:
+                zebra_live_rows = fetched_rows
+                _liveaccess_cache["zebra_live_rows"] = fetched_rows
+            elif zebra_live_rows:
+                logging.warning("[zebrasms liveaccess] Empty rows returned; preserving previous live ranges.")
+        elif zebra_live_rows:
+            logging.warning("[zebrasms liveaccess] API error/rate-limit; preserving previous live ranges.")
 
     live_added = 0
-    for svc_row in live_services:
+    for row in zebra_live_rows:
+        srv = (row.get("sender") or "").strip()
+        if not srv or not is_allowed_social_sender(srv):
+            continue
+        for rng in (row.get("ranges") or []):
+            if add_range_entry(
+                srv=srv,
+                rng=str(rng),
+                country="",
+                flag="",
+                provider="zebrasms",
+                from_db=False,
+                enforce_cap=True,
+            ):
+                live_added += 1
+
+    # 3. Fetch live ranges from MK Network v3 (/access_list)
+    mk_items = list(_liveaccess_cache.get("mk_access_items") or [])
+    if mknetwork_client:
+        mk_res = await mknetwork_client.get_access_list(limit=200, offset=0)
+        if isinstance(mk_res, dict) and mk_res.get("meta", {}).get("code") == 200:
+            raw_data = mk_res.get("data", {})
+            if isinstance(raw_data, list):
+                fetched_mk = raw_data
+            elif isinstance(raw_data, dict):
+                fetched_mk = raw_data.get("rows") or raw_data.get("items") or raw_data.get("ranges") or []
+            else:
+                fetched_mk = []
+            if fetched_mk:
+                mk_items = fetched_mk
+                _liveaccess_cache["mk_access_items"] = fetched_mk
+            elif mk_items:
+                logging.warning("[mknetwork access_list] Empty items returned; preserving previous MK live ranges.")
+        elif mk_items:
+            logging.warning("[mknetwork access_list] API error/rate-limit; preserving previous MK live ranges.")
+
+    for item in mk_items:
+        if not isinstance(item, dict):
+            continue
+        srv = (item.get("sender") or item.get("service") or item.get("operator") or "").strip()
+        country = (item.get("country") or "").strip()
+        rng_list = item.get("ranges")
+        if isinstance(rng_list, list) and rng_list:
+            for rng in rng_list:
+                if srv and is_allowed_social_sender(srv):
+                    if add_range_entry(
+                        srv=srv,
+                        rng=str(rng),
+                        country=country,
+                        flag="",
+                        provider="mknetwork",
+                        from_db=False,
+                        enforce_cap=True,
+                    ):
+                        live_added += 1
+        else:
+            rng_single = str(item.get("range") or item.get("prefix") or "").strip()
+            if srv and rng_single and is_allowed_social_sender(srv):
+                if add_range_entry(
+                    srv=srv,
+                    rng=rng_single,
+                    country=country,
+                    flag="",
+                    provider="mknetwork",
+                    from_db=False,
+                    enforce_cap=True,
+                ):
+                    live_added += 1
+
+    # 4. Fetch live ranges from VoltxSMS (/liveaccess) -> data.services[].{sid, ranges}
+    voltx_services = list(_liveaccess_cache.get("voltx_live_services") or [])
+    if voltxsms_client:
+        voltx_res = await voltxsms_client.get_live_access()
+        if voltxsms_client._is_ok(voltx_res):
+            data_dict = _extract_data_dict(voltx_res)
+            fetched_services = data_dict.get("services") or []
+            if fetched_services:
+                voltx_services = fetched_services
+                _liveaccess_cache["voltx_live_services"] = fetched_services
+            elif voltx_services:
+                logging.warning("[voltxsms liveaccess] Empty services returned; preserving previous Voltx live ranges.")
+        elif voltx_services:
+            logging.warning("[voltxsms liveaccess] API error/rate-limit; preserving previous Voltx live ranges.")
+
+    for svc_row in voltx_services:
         if not isinstance(svc_row, dict):
             continue
         srv = (svc_row.get("sid") or svc_row.get("service") or svc_row.get("sender") or "").strip()
@@ -1130,13 +1225,15 @@ async def _build_live_and_managed_ranges() -> list:
                 live_added += 1
 
     logging.info(
-        f"[ranges] voltx_services={len(live_services)}, "
-        f"db_rows={len(managed_rows)}, live_added={live_added}"
+        f"[ranges] zebra_rows={len(zebra_live_rows)}, mk_items={len(mk_items)}, "
+        f"voltx_services={len(voltx_services)}, db_rows={len(managed_rows)}, live_added={live_added}"
     )
 
     combined = []
-    for ranges_list in per_sender_ranges.values():
+    for ranges_list in per_key_ranges.values():
         combined.extend(ranges_list)
+
+    combined = _assign_provider_service_labels(combined)
 
     if combined:
         _liveaccess_cache["ranges"] = combined
@@ -1173,14 +1270,98 @@ async def get_live_and_managed_ranges(force_refresh: bool = False) -> list:
         return fresh
 
 
-async def liveaccess_auto_refresh_loop():
-    """Periodically refreshes auto-ranging cache in the background."""
-    while True:
-        try:
-            await get_live_and_managed_ranges(force_refresh=True)
-        except Exception as e:
-            logging.error(f"Error in liveaccess auto-refresh loop: {e}")
-        await asyncio.sleep(LIVEACCESS_REFRESH_INTERVAL_SECONDS)
+
+def _register_service_token(raw_service: str, provider: str) -> str:
+    key = f"{provider}::{raw_service}"
+    for existing_key, meta in _display_service_registry.items():
+        if meta["key"] == key:
+            return existing_key
+    token = f"s{len(_display_service_registry)}"
+    _display_service_registry[token] = {
+        "key": key,
+        "raw_service": raw_service,
+        "provider": provider,
+    }
+    return token
+
+
+def _assign_provider_service_labels(raw_entries: list[dict]) -> list[dict]:
+    """
+    Assigns display service labels while preserving exact sender casing:
+    - If the same sender ID appears across multiple distinct providers, the first provider
+      keeps the raw sender name (e.g., `Facebook`) and subsequent providers get numbered
+      automatically (`Facebook 1`, `Facebook 2`, ...).
+    - Within the same sender + provider, ranges stay grouped under that provider's label.
+    """
+    provider_order_by_sender: dict[str, list[str]] = {}
+    for item in raw_entries:
+        srv = (item.get("service") or "").strip()
+        prov = (item.get("provider") or "zebrasms").strip()
+        if not srv:
+            continue
+        seen_provs = provider_order_by_sender.setdefault(srv, [])
+        if prov not in seen_provs:
+            seen_provs.append(prov)
+
+    labeled = []
+    for item in raw_entries:
+        srv = (item.get("service") or "").strip()
+        prov = (item.get("provider") or "zebrasms").strip()
+        seen_provs = provider_order_by_sender.get(srv, [prov])
+        if len(seen_provs) > 1:
+            prov_idx = seen_provs.index(prov)
+            display_srv = srv if prov_idx == 0 else f"{srv} {prov_idx}"
+        else:
+            display_srv = srv
+
+        svc_token = _register_service_token(srv, prov)
+        new_item = dict(item)
+        new_item["raw_service"] = srv
+        new_item["display_service"] = display_srv
+        new_item["service_token"] = svc_token
+        labeled.append(new_item)
+    return labeled
+
+
+def _build_service_selection_keyboard(all_ranges: list[dict]) -> InlineKeyboardMarkup | None:
+    """Builds a 2-services-per-row keyboard with automatic provider numbering on duplicate sender IDs."""
+    eligible = [
+        r for r in all_ranges
+        if r.get("from_db") or is_allowed_social_sender(r.get("service", ""))
+    ]
+    if not eligible:
+        return None
+
+    labeled = _assign_provider_service_labels(eligible)
+    seen_buttons: set[tuple[str, str]] = set()
+    buttons: list[InlineKeyboardButton] = []
+
+    for item in labeled:
+        disp_srv = item["display_service"]
+        token = item["service_token"]
+        if (disp_srv, token) in seen_buttons:
+            continue
+        seen_buttons.add((disp_srv, token))
+        buttons.append(InlineKeyboardButton(f"🛡️ {disp_srv} 🟢", callback_data=f"get_srv_{token}"))
+
+    buttons.sort(key=lambda b: b.text.lower())
+    rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+    return InlineKeyboardMarkup(rows)
+
+
+def _resolve_selected_service(token_or_name: str, all_ranges: list[dict]) -> tuple[str, str | None, str]:
+    """Resolves a callback service token (or raw service name) to (raw_service, provider_filter, display_label)."""
+    meta = _display_service_registry.get(token_or_name)
+    if meta:
+        raw_srv = meta["raw_service"]
+        prov = meta["provider"]
+        labeled = _assign_provider_service_labels(all_ranges)
+        disp = next(
+            (r["display_service"] for r in labeled if r.get("service") == raw_srv and r.get("provider") == prov),
+            raw_srv,
+        )
+        return raw_srv, prov, disp
+    return token_or_name, None, token_or_name
 
 
 async def build_channel_keyboard(bot, otp_code: str, include_bot_button: bool = True) -> InlineKeyboardMarkup:
@@ -1200,7 +1381,7 @@ async def build_channel_keyboard(bot, otp_code: str, include_bot_button: bool = 
 
 
 async def auto_delete_allocation_message(context: ContextTypes.DEFAULT_TYPE, chat_id: int, message_id: int, alloc_keys: list[str]):
-    """Waits 15 minutes (900 seconds) and removes allocations + deletes the message if still active."""
+    """Waits 15 minutes (900 seconds) and deletes the message if no OTP arrived."""
     await asyncio.sleep(900)
     remaining_active = [k for k in alloc_keys if k in active_allocations]
     if remaining_active:
@@ -1282,7 +1463,7 @@ async def maybe_broadcast_db_range_country_alert(
 
     masked_num = mask_phone_number(target_number)
     db_range_val = (matched_db_range.get("range") or "").strip()
-    db_provider = (matched_db_range.get("provider") or "voltxsms").strip()
+    db_provider = (matched_db_range.get("provider") or "zebrasms").strip()
     sender_label = (sender or "OTP").strip()
     country_label = (resolved_country or "Unknown").strip()
     flag_label = (resolved_flag or "🌐").strip()
@@ -1395,7 +1576,6 @@ async def cmd_test_sms(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     )
 
-
 async def forward_otp_to_groups(
     app,
     target_number: str,
@@ -1405,7 +1585,7 @@ async def forward_otp_to_groups(
     otp_code: str,
     msg_text: str,
 ):
-    """Forwards received OTPs to tracked/configured groups in a clean table-like monospace layout."""
+    """Forwards received OTPs to tracked/configured groups in a clean table-like monospace layout matching the screenshot."""
     group_chats: list[int] = []
     seen_groups: set[int] = set()
 
@@ -1424,6 +1604,7 @@ async def forward_otp_to_groups(
     code_label = str(otp_code or "").strip()
     sms_body = (msg_text or "").strip()
 
+    # Align labels & values in a monospace table block so it renders cleanly on mobile Telegram
     col1_w = 8
     table_lines = [
         f"» {'NUMBER':<{col1_w}} | {masked_num}",
@@ -1484,6 +1665,7 @@ async def dispatch_consumer_loop(app):
             user_chat_id = allocation_info["chat_id"]
             country_name = allocation_info["country"]
             flag_icon = allocation_info["flag"]
+            user_fname = allocation_info.get("first_name", "User")
 
             dm_text = f"📱 `{target_number}`"
 
@@ -1557,7 +1739,96 @@ async def dispatch_otp(app, allocation_info, target_number, otp_code, sender, ms
     await otp_dispatch_queue.put((allocation_info, target_number, otp_code, sender, msg_text))
 
 
-# --- Global Checker Loop polling VoltxSMS /success-otp ---
+# --- Global Checker Loops polling ZebraSMS and MK Network v3 ---
+async def global_zebrasms_poller(app):
+    """Polls ZebraSMS /publicapi/getupdate endpoint and dispatches messages to matching active allocations."""
+    while True:
+        try:
+            if zebrasms_client and active_allocations:
+                res = await zebrasms_client.get_updates()
+                if isinstance(res, dict) and res.get("meta", {}).get("code") == 0:
+                    rows = res.get("data", {}).get("rows", []) or []
+                    for row in rows:
+                        target_num = row.get("number") or ""
+                        msg_text = row.get("message", "")
+                        sender = row.get("sender", "UNKNOWN")
+                        otp_code = extract_code(msg_text)
+
+                        for alloc_key, info in list(active_allocations.items()):
+                            if info.get("provider", "zebrasms") != "zebrasms":
+                                continue
+                            alloc_num = info.get("number") or ""
+                            if alloc_num == target_num or alloc_num.replace("+", "") == target_num.replace("+", ""):
+                                await dispatch_otp(app, info, target_num, otp_code, sender, msg_text)
+                                active_allocations.pop(alloc_key, None)
+        except Exception as e:
+            logging.error(f"Error in ZebraSMS global poller: {e}")
+
+        await asyncio.sleep(2.0)
+
+
+async def global_mknetwork_poller(app):
+    """Polls MK Network v3 /check/status in batches for active MK allocations and deduplicates by sms_id."""
+    while True:
+        try:
+            if mknetwork_client and active_allocations:
+                mk_entries = [
+                    (alloc_key, info)
+                    for alloc_key, info in list(active_allocations.items())
+                    if info.get("provider") == "mknetwork" and info.get("request_id") is not None
+                ]
+                if mk_entries:
+                    id_to_alloc = {int(info["request_id"]): (alloc_key, info) for alloc_key, info in mk_entries}
+                    request_ids = list(id_to_alloc.keys())
+
+                    for idx in range(0, len(request_ids), 100):
+                        batch_ids = request_ids[idx:idx + 100]
+                        res = await mknetwork_client.check_status(batch_ids)
+                        if isinstance(res, dict) and res.get("meta", {}).get("code") == 200:
+                            results = res.get("data", {}).get("results", []) or []
+                            for item in results:
+                                req_id = item.get("request_id")
+                                status = (item.get("status") or "").lower()
+                                target_num = item.get("number") or f"+{item.get('full_number', '')}"
+                                match = id_to_alloc.get(int(req_id)) if req_id is not None else None
+                                if not match:
+                                    continue
+                                alloc_key, info = match
+
+                                if status in ("expired", "not_found"):
+                                    active_allocations.pop(alloc_key, None)
+                                    continue
+
+                                messages = item.get("messages") or []
+                                if messages:
+                                    for m in messages:
+                                        sms_id = str(m.get("sms_id") or "")
+                                        if sms_id:
+                                            if len(seen_mk_sms_ids) > MAX_SEEN_SIZE:
+                                                seen_mk_sms_ids.clear()
+                                            if sms_id in seen_mk_sms_ids:
+                                                continue
+                                            seen_mk_sms_ids.add(sms_id)
+                                        m_text = m.get("full_sms") or m.get("message") or ""
+                                        m_otp = str(m.get("otp_code") or extract_code(m_text))
+                                        m_sender = str(m.get("sender") or info.get("service") or "MKNETWORK")
+                                        await dispatch_otp(app, info, target_num, m_otp, m_sender, m_text)
+                                elif status in ("success", "multiple"):
+                                    full_sms = item.get("full_sms") or ""
+                                    otp_val = str(item.get("otp_code") or extract_code(full_sms))
+                                    sender_val = str(item.get("sender") or info.get("service") or "MKNETWORK")
+                                    dedupe_key = f"{req_id}_{otp_val}_{full_sms}"
+                                    if dedupe_key not in seen_mk_sms_ids:
+                                        if len(seen_mk_sms_ids) > MAX_SEEN_SIZE:
+                                            seen_mk_sms_ids.clear()
+                                        seen_mk_sms_ids.add(dedupe_key)
+                                        await dispatch_otp(app, info, target_num, otp_val, sender_val, full_sms)
+        except Exception as e:
+            logging.error(f"Error in MKNetwork global poller: {e}")
+
+        await asyncio.sleep(3.5)
+
+
 async def global_voltxsms_poller(app):
     """Polls VoltxSMS /success-otp endpoint and dispatches OTPs for numbers allocated to this bot/user."""
     while True:
@@ -1599,6 +1870,8 @@ async def global_voltxsms_poller(app):
             logging.error(f"Error in VoltxSMS poller: {e}")
 
         await asyncio.sleep(5.0)
+
+
 
 
 async def fake_sms_generator_loop(app):
@@ -1696,19 +1969,20 @@ async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     keyboard = [
         [
-            InlineKeyboardButton("⚡ VoltxSMS", callback_data="admin_prov_voltxsms"),
-            InlineKeyboardButton("🧪 Toggle Fake SMS 🟠", callback_data="admin_toggle_fake"),
+            InlineKeyboardButton("🦓 ZebraSMS", callback_data="admin_prov_zebrasms"),
+            InlineKeyboardButton("🌐 MK Network", callback_data="admin_prov_mknetwork"),
         ],
         [
+            InlineKeyboardButton("🧪 Toggle Fake SMS 🟠", callback_data="admin_toggle_fake"),
             InlineKeyboardButton("📢 Broadcast Msg 🔵", callback_data="admin_broadcast"),
-        ],
+        ]
     ]
 
     fake_status = "🟢 ON" if fake_otp_settings["enabled"] else "🔴 OFF"
     admin_msg = (
         f"🛠 **Admin Configuration Panel** 🛠\n\n"
         f"🧪 **Fake SMS Simulation:** {fake_status} (Interval: {fake_otp_settings['interval']}s)\n\n"
-        f"👇 *Select an option below:*"
+        f"👇 *Select a provider to manage ranges or toggle settings:*"
     )
     await update.message.reply_text(admin_msg, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard))
 
@@ -1723,8 +1997,8 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
     data = query.data
 
     if data.startswith("admin_prov_"):
-        prov = data.replace("admin_prov_", "") or "voltxsms"
-        prov_label = "VoltxSMS"
+        prov = data.replace("admin_prov_", "")
+        prov_label = "MK Network" if prov == "mknetwork" else ("VoltxSMS" if prov == "voltxsms" else "ZebraSMS")
         context.user_data["admin_provider"] = prov
         managed_ranges = await asyncio.to_thread(db_get_managed_ranges, prov)
 
@@ -1744,8 +2018,8 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             ],
             [
                 InlineKeyboardButton("⚠️ Clear All 🟠", callback_data=f"admin_clear_{prov}"),
-                InlineKeyboardButton("🔙 Back", callback_data="admin_back_main"),
-            ],
+                InlineKeyboardButton("🔙 Back", callback_data="admin_back_main")
+            ]
         ]
         await query.edit_message_text(msg, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard))
         return
@@ -1755,64 +2029,59 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         context.user_data["waiting_for_range"] = None
         keyboard = [
             [
-                InlineKeyboardButton("⚡ VoltxSMS", callback_data="admin_prov_voltxsms"),
-                InlineKeyboardButton("🧪 Toggle Fake SMS 🟠", callback_data="admin_toggle_fake"),
+                InlineKeyboardButton("🦓 ZebraSMS", callback_data="admin_prov_zebrasms"),
+                InlineKeyboardButton("🌐 MK Network", callback_data="admin_prov_mknetwork"),
             ],
             [
+                InlineKeyboardButton("🧪 Toggle Fake SMS 🟠", callback_data="admin_toggle_fake"),
                 InlineKeyboardButton("📢 Broadcast Msg 🔵", callback_data="admin_broadcast"),
-            ],
+            ]
         ]
         fake_status = "🟢 ON" if fake_otp_settings["enabled"] else "🔴 OFF"
         admin_msg = (
             f"🛠 **Admin Configuration Panel** 🛠\n\n"
             f"🧪 **Fake SMS Simulation:** {fake_status} (Interval: {fake_otp_settings['interval']}s)\n\n"
-            f"👇 *Select an option below:*"
+            f"👇 *Select a provider to manage ranges or toggle settings:*"
         )
         await query.edit_message_text(admin_msg, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard))
         return
 
     elif data.startswith("admin_add_"):
-        prov = data.replace("admin_add_", "") or "voltxsms"
+        prov = data.replace("admin_add_", "")
+        prov_label = "MK Network" if prov == "mknetwork" else ("VoltxSMS" if prov == "voltxsms" else "ZebraSMS")
         context.user_data["waiting_for_range"] = prov
         context.user_data["waiting_for_broadcast"] = False
         await query.message.reply_text(
-            "✍ **Send configuration for VoltxSMS:**\n\n`Service | Country | Range`\n👉 *Example:* `WhatsApp | Ivory Coast | 22501XXX`",
+            f"✍ **Send configuration for {prov_label}:**\n\n`Service | Country | Range`\n👉 *Example:* `WhatsApp | Ivory Coast | 22501XXX`",
             parse_mode="Markdown",
         )
         await query.answer()
 
     elif data.startswith("admin_del_select_"):
-        prov = data.replace("admin_del_select_", "") or "voltxsms"
+        prov = data.replace("admin_del_select_", "")
         await query.answer()
         managed_ranges = await asyncio.to_thread(db_get_managed_ranges, prov)
         if not managed_ranges:
             await query.edit_message_text("❌ No active ranges found to delete.")
             return
 
-        keyboard = []
-        for idx, r in enumerate(managed_ranges):
-            del_token = f"del_{idx}_{int(time.monotonic() * 1000)}"
-            pending_delete_targets[del_token] = (str(r["service"]), str(r["range"]))
-            keyboard.append([
-                InlineKeyboardButton(
-                    f"❌ Delete {r['flag']} {r['service']} ({r['range']}) 🔴",
-                    callback_data=f"admin_del_{del_token}",
-                )
-            ])
+        keyboard = [
+            [InlineKeyboardButton(f"❌ Delete {r['flag']} {r['service']} ({r['range']}) 🔴", callback_data=f"admin_del_{r['service']}_{r['range']}")]
+            for r in managed_ranges
+        ]
         keyboard.append([InlineKeyboardButton("🔙 Back", callback_data=f"admin_prov_{prov}")])
-        await query.edit_message_text("🗑 **Select range to delete:**", reply_markup=InlineKeyboardMarkup(keyboard))
+        await query.edit_message_text(f"🗑 **Select range to delete:**", reply_markup=InlineKeyboardMarkup(keyboard))
 
     elif data.startswith("admin_del_"):
-        del_token = data.replace("admin_del_", "", 1)
-        target = pending_delete_targets.pop(del_token, None)
-        if target:
-            srv_to_del, range_to_del = target
+        parts = data.replace("admin_del_", "").split("_", 1)
+        if len(parts) == 2:
+            srv_to_del, range_to_del = parts[0], parts[1]
             await asyncio.to_thread(db_delete_specific_range, range_to_del, srv_to_del)
             invalidate_liveaccess_cache()
             await query.answer(f"Deleted {srv_to_del} range {range_to_del}", show_alert=True)
             await query.edit_message_text(f"✅ **Range `{range_to_del}` for service `{srv_to_del}` deleted.**", parse_mode="Markdown")
         else:
-            await query.answer("Delete target expired or invalid.", show_alert=True)
+            await query.answer("Invalid delete target.", show_alert=True)
 
     elif data == "admin_toggle_fake":
         fake_otp_settings["enabled"] = not fake_otp_settings["enabled"]
@@ -1827,32 +2096,40 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         await query.message.reply_text("📢 **Send the message you wish to broadcast:**", parse_mode="Markdown")
 
     elif data.startswith("admin_clear_"):
-        prov = data.replace("admin_clear_", "") or "voltxsms"
+        prov = data.replace("admin_clear_", "")
         await asyncio.to_thread(db_clear_managed_ranges, prov)
         invalidate_liveaccess_cache()
         await query.answer("Ranges cleared!", show_alert=True)
         await query.edit_message_text("🗑 **All configured ranges cleared.**")
 
 
-async def _allocate_single_voltx_number(range_val: str) -> tuple[str, str, str | None] | None:
-    """Requests one number from VoltxSMS POST /getnum using rid (range digits without XXX)."""
-    if not voltxsms_client:
+async def _allocate_single_provider_number(provider: str, range_val: str) -> tuple[str, str, str | None, int | None] | None:
+    """Requests one number from ZebraSMS or MK Network v3 and normalizes the result."""
+    if provider == "mknetwork" and mknetwork_client:
+        res = await mknetwork_client.get_number(range_val=range_val)
+        if isinstance(res, dict) and res.get("meta", {}).get("code") == 200:
+            row = res.get("data")
+            if isinstance(row, list) and row:
+                row = row[0]
+            if isinstance(row, dict):
+                num_val = row.get("number") or (f"+{row['full_number']}" if row.get("full_number") else None)
+                req_id = row.get("request_id")
+                country_val = row.get("country")
+                if num_val:
+                    alloc_key = f"mk_{req_id}" if req_id is not None else num_val
+                    return alloc_key, num_val, country_val, int(req_id) if req_id is not None else None
         return None
-    res = await voltxsms_client.get_number(range_val=range_val)
-    if voltxsms_client._is_ok(res):
-        row = _extract_data_dict(res)
-        if isinstance(row, dict):
-            num_val = (
-                row.get("full_number")
-                or (f"+{row['no_plus_number']}" if row.get("no_plus_number") else None)
-                or row.get("number")
-            )
-            country_val = row.get("country")
-            if num_val:
-                num_str = str(num_val).strip()
-                if not num_str.startswith("+"):
-                    num_str = f"+{num_str}"
-                return num_str, num_str, country_val
+
+    if zebrasms_client:
+        res = await zebrasms_client.get_number(range_val=range_val)
+        if isinstance(res, dict) and res.get("meta", {}).get("code") == 0:
+            rows = res.get("data", {}).get("rows", []) or []
+            if rows:
+                row = rows[0]
+                num_val = row.get("number")
+                country_val = row.get("country")
+                if num_val:
+                    return num_val, num_val, country_val, None
     return None
 
 
@@ -1863,19 +2140,23 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
 
     if data.startswith("get_srv_"):
         await query.answer()
-        selected_service = data.replace("get_srv_", "", 1)
+        raw_token = data.replace("get_srv_", "", 1)
         all_ranges = await get_live_and_managed_ranges()
+        selected_service, prov_filter, display_label = _resolve_selected_service(raw_token, all_ranges)
 
-        matching_ranges = [r for r in all_ranges if r["service"] == selected_service]
+        matching_ranges = [
+            r for r in all_ranges
+            if r["service"] == selected_service and (not prov_filter or r.get("provider", "zebrasms") == prov_filter)
+        ]
 
         if not matching_ranges:
-            await query.edit_message_text(f"⚠ No ranges found for service `{selected_service}`.", parse_mode="Markdown")
+            await query.edit_message_text(f"⚠ No ranges found for service `{display_label}`.", parse_mode="Markdown")
             return
 
         country_buttons = [
             InlineKeyboardButton(
                 f"{r['flag']} {r['country']} ({r['range']})",
-                callback_data=f"prov_{r.get('provider', 'voltxsms')}_{r['range']}"
+                callback_data=f"prov_{r.get('provider', 'zebrasms')}_{r['range']}"
             )
             for r in matching_ranges
         ]
@@ -1883,7 +2164,7 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
         keyboard.append([InlineKeyboardButton("🔙 Back to Services", callback_data="back_to_services")])
 
         await query.edit_message_text(
-            f"🛠 *Selected Service:* `{selected_service}`\n\n👇 *Select Country / Active Range to allocate number:*",
+            f"🛠 *Selected Service:* `{display_label}`\n\n👇 *Select Country / Active Range to allocate number:*",
             parse_mode="Markdown",
             reply_markup=InlineKeyboardMarkup(keyboard),
         )
@@ -1892,15 +2173,12 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
     elif data == "back_to_services":
         await query.answer()
         all_ranges = await get_live_and_managed_ranges()
-        services = sorted(list(set(
-            r["service"] for r in all_ranges if r.get("from_db") or is_allowed_social_sender(r["service"])
-        )))
-        if not services:
+        markup = _build_service_selection_keyboard(all_ranges)
+        if not markup:
             await query.edit_message_text("⚠ No active social media ranges available right now.", parse_mode="Markdown")
             return
 
-        keyboard = [[InlineKeyboardButton(f"🛡️ {srv} 🟢", callback_data=f"get_srv_{srv}")] for srv in services]
-        await query.edit_message_text("📱 *Select a Service:*", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard))
+        await query.edit_message_text("📱 *Select a Service:*", parse_mode="Markdown", reply_markup=markup)
         return
 
     elif data.startswith("prov_") or data.startswith("change_"):
@@ -1909,8 +2187,8 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
         clean_data = data.replace("change_", "", 1) if is_change else data.replace("prov_", "", 1)
 
         parts = clean_data.split("_", 1)
-        chosen_provider = parts[0] if len(parts) == 2 else "voltxsms"
-        selected_range = parts[1] if len(parts) == 2 else parts[0]
+        chosen_provider = parts[0]
+        selected_range = parts[1]
 
         if is_change:
             try:
@@ -1920,8 +2198,8 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
 
         all_ranges = await get_live_and_managed_ranges()
         matched_item = next(
-            (r for r in all_ranges if r["range"] == selected_range),
-            {},
+            (r for r in all_ranges if r["range"] == selected_range and r.get("provider", "zebrasms") == chosen_provider),
+            next((r for r in all_ranges if r["range"] == selected_range), {}),
         )
 
         c_name, flag_icon = auto_detect_country_and_flag(matched_item.get("country", ""), selected_range)
@@ -1935,16 +2213,16 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
         allocated_results = []
         await asyncio.sleep(0.3)
         raw_allocs = await asyncio.gather(
-            _allocate_single_voltx_number(selected_range),
-            _allocate_single_voltx_number(selected_range),
+            _allocate_single_provider_number(chosen_provider, selected_range),
+            _allocate_single_provider_number(chosen_provider, selected_range),
         )
         seen_nums = set()
         for entry in raw_allocs:
             if entry:
-                _, num_val, row_country = entry
+                alloc_key, num_val, row_country, req_id = entry
                 if num_val and num_val not in seen_nums:
                     seen_nums.add(num_val)
-                    allocated_results.append((num_val, num_val, row_country))
+                    allocated_results.append((alloc_key, num_val, row_country, req_id))
 
         if allocated_results:
             first_entry = allocated_results[0]
@@ -1953,23 +2231,21 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
 
             rand_fname, rand_lname = generate_random_english_name()
             number_copy_buttons = []
-            created_alloc_keys = []
 
-            for idx, (_, allocated_num, row_country) in enumerate(allocated_results):
-                if allocated_num:
-                    unique_alloc_key = f"{allocated_num}#{idx}#{int(time.monotonic() * 1000)}"
-                    created_alloc_keys.append(unique_alloc_key)
+            for alloc_key, allocated_num, row_country, req_id in allocated_results:
+                if alloc_key and allocated_num:
                     num_c_name, num_flag = auto_detect_country_and_flag(
                         row_country if row_country else final_country_name,
                         allocated_num,
                     )
-                    active_allocations[unique_alloc_key] = {
+                    active_allocations[alloc_key] = {
                         "chat_id": chat_id,
                         "country": num_c_name,
                         "flag": num_flag,
                         "number": allocated_num,
                         "provider": chosen_provider,
                         "service": matched_item.get("service", "OTP"),
+                        "request_id": req_id,
                         "first_name": rand_fname,
                     }
                     number_copy_buttons.append(
@@ -1997,7 +2273,7 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
                     context=context,
                     chat_id=chat_id,
                     message_id=allocated_msg.message_id,
-                    alloc_keys=created_alloc_keys,
+                    alloc_key=first_entry[0]
                 )
             )
         else:
@@ -2006,7 +2282,7 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
                 [InlineKeyboardButton("🔙 Back to Services", callback_data="back_to_services")]
             ])
             await loading_msg.edit_text(
-                "❌ **Out of stock or API error hit.** Tap below to try again or choose another service.",
+                f"❌ **Out of stock or API error hit.** Tap below to try again or choose another service.",
                 parse_mode="Markdown",
                 reply_markup=fallback_keyboard
             )
@@ -2145,7 +2421,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     if context.user_data.get("waiting_for_range"):
-        prov = context.user_data.get("waiting_for_range") or "voltxsms"
+        prov = context.user_data.get("waiting_for_range")
 
         if text.count("|") != 2:
             await update.message.reply_text("⚠️ **Format Error!** Use: `Service | Country | Range`", parse_mode="Markdown")
@@ -2179,15 +2455,12 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
 
     if "Get Number" in text:
         all_ranges = await get_live_and_managed_ranges()
-        services = sorted(list(set(
-            r["service"] for r in all_ranges if r.get("from_db") or is_allowed_social_sender(r["service"])
-        )))
-        if not services:
+        markup = _build_service_selection_keyboard(all_ranges)
+        if not markup:
             await update.message.reply_text("⚠ No active social media ranges available right now.", parse_mode="Markdown")
             return
 
-        keyboard = [[InlineKeyboardButton(f"🛡️ {srv} 🟢", callback_data=f"get_srv_{srv}")] for srv in services]
-        await update.message.reply_text("📱 *Select a Service:*", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard))
+        await update.message.reply_text("📱 *Select a Service:*", parse_mode="Markdown", reply_markup=markup)
 
     elif "Active Engine" in text:
         await update.message.reply_text("⚡ Active delivery engines are online and ready.", parse_mode="Markdown")
@@ -2222,7 +2495,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
         await update.message.reply_text(f"🎁 **Referral Link:**\n🔗 `https://t.me/{bot_username}?start={user_chat_id}`", parse_mode="Markdown")
 
     elif "My Profile" in text:
-        user_nums = [info.get("number") for _, info in active_allocations.items() if info["chat_id"] == user_chat_id]
+        user_nums = [info.get("number") for n, info in active_allocations.items() if info["chat_id"] == user_chat_id]
         nums_text = "\n".join([f"• `{num}`" for num in user_nums]) if user_nums else "None"
         await update.message.reply_text(f"👤 **User Profile**\n\n🆔 ID: `{user_chat_id}`\n📱 Active Numbers:\n{nums_text}", parse_mode="Markdown")
 
@@ -2256,6 +2529,8 @@ async def _start_background_workers(application) -> None:
     await asyncio.sleep(1.0)
     await get_cached_bot_username(application.bot)
     application.create_task(dispatch_consumer_loop(application))
+    application.create_task(global_zebrasms_poller(application))
+    application.create_task(global_mknetwork_poller(application))
     application.create_task(global_voltxsms_poller(application))
     application.create_task(fake_sms_generator_loop(application))
     application.create_task(liveaccess_auto_refresh_loop())
@@ -2285,5 +2560,5 @@ if __name__ == "__main__":
     app.add_handler(MessageHandler(filters.ChatType.GROUPS & filters.StatusUpdate.ALL, handle_group_chat_tracking))
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_text_messages))
 
-    print("🤖 Bot running with VoltxSMS Public API integration...")
+    print("🤖 Bot running with high-concurrency ZebraSMS + MK Network v3 integration...")
     app.run_polling(drop_pending_updates=True)
