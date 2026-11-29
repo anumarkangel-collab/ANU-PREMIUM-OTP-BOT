@@ -2654,15 +2654,15 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
     if (context.user_data if isinstance(context.user_data, dict) else {}).get("waiting_for_broadcast"):
         (context.user_data if isinstance(context.user_data, dict) else {})["waiting_for_broadcast"] = False
         all_users = await asyncio.to_thread(db_get_all_users) or [user_chat_id]
-        status_msg = await update.message.reply_text(f"⏳ Sending broadcast to {len(all_users)} users...")
+        status_msg = await msg.reply_text(f"⏳ Sending broadcast to {len(all_users)} users...")
 
         success, failed = 0, 0
         header = "📢 ANNOUNCEMENT 📢\n\n"
 
         for uid in all_users:
             try:
-                if update.message.text:
-                    orig_entities = list(update.message.entities or ())
+                if msg.text:
+                    orig_entities = list(msg.entities or ())
                     shifted_entities = [
                         e for e in (
                             type(ent)(
@@ -2679,14 +2679,14 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                     ]
                     await context.bot.send_message(
                         chat_id=uid,
-                        text=f"{header}{update.message.text}",
+                        text=f"{header}{msg.text}",
                         entities=shifted_entities,
-                        reply_markup=update.message.reply_markup,
+                        reply_markup=msg.reply_markup,
                     )
                 else:
-                    await update.message.copy(
+                    await msg.copy(
                         chat_id=uid,
-                        caption=f"{header}{update.message.caption}" if update.message.caption else None,
+                        caption=f"{header}{msg.caption}" if msg.caption else None,
                         caption_entities=(
                             [
                                 type(ent)(
@@ -2698,12 +2698,12 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
                                     language=ent.language,
                                     custom_emoji_id=ent.custom_emoji_id,
                                 )
-                                for ent in (update.message.caption_entities or ())
+                                for ent in (msg.caption_entities or ())
                             ]
-                            if update.message.caption
+                            if msg.caption
                             else None
                         ),
-                        reply_markup=update.message.reply_markup,
+                        reply_markup=msg.reply_markup,
                     )
                 success += 1
             except Exception as e:
@@ -2716,7 +2716,10 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         return
 
-    text = update.message.text.strip() if update.message.text else ""
+    msg = update.message
+    if not msg:
+        return
+    text = msg.text.strip() if msg.text else ""
 
     menu_buttons = ("Get Number", "Active Engine", "Live Feed", "Referrals", "My Profile", "2FA Online", "Support Hub")
     if any(btn in text for btn in menu_buttons):
@@ -2731,16 +2734,16 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
             code = totp.now()
             remaining = 30 - (int(asyncio.get_event_loop().time()) % 30)
             refresh_keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Refresh Code", callback_data=f"refresh_2fa_{secret_key}")]])
-            await update.message.reply_text(f"🔐 *Generated 2FA Code*\n\n🔑 Code: `{code}`\n⏳ Valid for ~{remaining}s", parse_mode="Markdown", reply_markup=refresh_keyboard)
+            await msg.reply_text(f"🔐 *Generated 2FA Code*\n\n🔑 Code: `{code}`\n⏳ Valid for ~{remaining}s", parse_mode="Markdown", reply_markup=refresh_keyboard)
         except Exception:
-            await update.message.reply_text("❌ Invalid 2FA secret key!", reply_markup=get_main_keyboard())
+            await msg.reply_text("❌ Invalid 2FA secret key!", reply_markup=get_main_keyboard())
         return
 
     if (context.user_data if isinstance(context.user_data, dict) else {}).get("waiting_for_range"):
         prov = (context.user_data if isinstance(context.user_data, dict) else {}).get("waiting_for_range")
 
         if text.count("|") != 2:
-            await update.message.reply_text("⚠️ **Format Error!** Use: `Service | Country | Range`", parse_mode="Markdown")
+            await msg.reply_text("⚠️ **Format Error!** Use: `Service | Country | Range`", parse_mode="Markdown")
             return
 
         parts = [p.strip() for p in text.split("|")]
@@ -2756,13 +2759,13 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
         await get_live_and_managed_ranges(force_refresh=True)
 
         if saved_ok:
-            await update.message.reply_text(
+            await msg.reply_text(
                 f"✅ **Successfully saved range!**\n📌 Service: `{service}`\n{detected_flag} Country: `{c_name}`\n🔢 Range: `{range_val}`",
                 parse_mode="Markdown",
                 reply_markup=get_main_keyboard(),
             )
         else:
-            await update.message.reply_text(
+            await msg.reply_text(
                 "❌ **Failed to save range to database.** Check Supabase configuration or logs.",
                 parse_mode="Markdown",
                 reply_markup=get_main_keyboard(),
@@ -2775,33 +2778,33 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
             r["service"] for r in all_ranges if r.get("from_db") or is_allowed_social_sender(r["service"])
         )))
         if not services:
-            await update.message.reply_text("⚠ No active social media ranges available right now.", parse_mode="Markdown")
+            await msg.reply_text("⚠ No active social media ranges available right now.", parse_mode="Markdown")
             return
 
         keyboard = [[InlineKeyboardButton(f"🛡️ {srv} 🟢", callback_data=f"get_srv_{srv}")] for srv in services]
-        await update.message.reply_text("📱 *Select a Service:*", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard))
+        await msg.reply_text("📱 *Select a Service:*", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard))
 
     elif "Active Engine" in text:
-        await update.message.reply_text("⚡ Active delivery engines are online and ready.", parse_mode="Markdown")
+        await msg.reply_text("⚡ Active delivery engines are online and ready.", parse_mode="Markdown")
 
     elif "Live Feed" in text:
-        await update.message.reply_text("📭 Live feed monitor active.", parse_mode="Markdown")
+        await msg.reply_text("📭 Live feed monitor active.", parse_mode="Markdown")
 
     elif "Referrals" in text:
         bot_username = (await context.bot.get_me()).username
-        await update.message.reply_text(f"🎁 **Referral Link:**\n🔗 `https://t.me/{bot_username}?start={user_chat_id}`", parse_mode="Markdown")
+        await msg.reply_text(f"🎁 **Referral Link:**\n🔗 `https://t.me/{bot_username}?start={user_chat_id}`", parse_mode="Markdown")
 
     elif "My Profile" in text:
         user_nums = [info.get("number") for n, info in active_allocations.items() if info["chat_id"] == user_chat_id]
         nums_text = "\n".join([f"• `{num}`" for num in user_nums]) if user_nums else "None"
-        await update.message.reply_text(f"👤 **User Profile**\n\n🆔 ID: `{user_chat_id}`\n📱 Active Numbers:\n{nums_text}", parse_mode="Markdown")
+        await msg.reply_text(f"👤 **User Profile**\n\n🆔 ID: `{user_chat_id}`\n📱 Active Numbers:\n{nums_text}", parse_mode="Markdown")
 
     elif "2FA Online" in text:
         (context.user_data if isinstance(context.user_data, dict) else {})["waiting_for_2fa"] = True
-        await update.message.reply_text("🔐 **Send your 2FA Secret Key below:**", parse_mode="Markdown")
+        await msg.reply_text("🔐 **Send your 2FA Secret Key below:**", parse_mode="Markdown")
 
     elif "Support Hub" in text:
-        await update.message.reply_text(f"🎧 **Support Hub**\n\nContact support agent directly {SUPPORT_USERNAME}", parse_mode="Markdown")
+        await msg.reply_text(f"🎧 **Support Hub**\n\nContact support agent directly {SUPPORT_USERNAME}", parse_mode="Markdown")
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
