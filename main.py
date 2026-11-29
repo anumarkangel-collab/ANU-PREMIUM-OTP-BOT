@@ -1360,6 +1360,38 @@ mknetwork_client = MKNetworkClient(MKNETWORK_API_KEY) if MKNETWORK_API_KEY else 
 zenex_client = ZenexClient(ZENEX_API_KEY) if ZENEX_API_KEY else None
 
 
+def _disambiguate_service_labels(raw_items: list[dict]) -> list[dict]:
+    """
+    When multiple providers offer the exact same sender ID [Service] (for example,
+    ZebraSMS and MK Network both have 'Facebook'), keeps the first occurrence as
+    'Facebook', the second distinct provider as 'Facebook [1]', the third as
+    'Facebook [2]', and so on, while keeping the same provider's ranges under the
+    same label.
+    """
+    provider_label_map: dict[tuple[str, str], str] = {}
+    base_provider_counts: dict[str, int] = {}
+
+    out = []
+    for item in raw_items:
+        row = dict(item)
+        base_srv = (row.get("service") or "").strip()
+        prov = (row.get("provider") or "zebrasms").strip().lower()
+        key = (base_srv, prov)
+
+        if key not in provider_label_map:
+            seen_count = base_provider_counts.get(base_srv, 0)
+            if seen_count == 0:
+                assigned_label = base_srv
+            else:
+                assigned_label = f"{base_srv} [{seen_count}]"
+            provider_label_map[key] = assigned_label
+            base_provider_counts[base_srv] = seen_count + 1
+
+        row["display_service"] = provider_label_map[key]
+        out.append(row)
+    return out
+
+
 async def _build_live_and_managed_ranges() -> list:
     """
     Combines saved DB/fallback ranges with live ranges from ZebraSMS and MK Network v3:
@@ -1554,6 +1586,8 @@ async def _build_live_and_managed_ranges() -> list:
     combined = []
     for ranges_list in per_sender_ranges.values():
         combined.extend(ranges_list)
+
+    combined = _disambiguate_service_labels(combined)
 
     if combined:
         _liveaccess_cache["ranges"] = combined
@@ -2667,7 +2701,7 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
         selected_service = data.replace("get_srv_", "", 1)
         all_ranges = await get_live_and_managed_ranges()
 
-        matching_ranges = [r for r in all_ranges if r["service"] == selected_service]
+        matching_ranges = [r for r in all_ranges if r.get("display_service") or r["service"] == selected_service]
 
         if not matching_ranges:
             await query.edit_message_text(f"⚠ No ranges found for service `{selected_service}`.", parse_mode="Markdown")
@@ -2701,7 +2735,7 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
         await query.answer()
         all_ranges = await get_live_and_managed_ranges()
         services = sorted(list(set(
-            r["service"] for r in all_ranges if r.get("from_db") or is_allowed_social_sender(r["service"])
+            r.get("display_service") or r["service"] for r in all_ranges if r.get("from_db") or is_allowed_social_sender(r.get("display_service") or r["service"])
         )))
         if not services:
             await query.edit_message_text("⚠ No active social media ranges available right now.", parse_mode="Markdown")
@@ -2777,7 +2811,7 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
                         "flag": num_flag,
                         "number": allocated_num,
                         "provider": chosen_provider,
-                        "service": matched_item.get("service", "OTP"),
+                        "service": matched_item.get("display_service") or matched_item.get("service", "OTP"),
                         "request_id": req_id,
                         "first_name": rand_fname,
                     }
@@ -3183,7 +3217,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
     if "Get Number" in text:
         all_ranges = await get_live_and_managed_ranges()
         services = sorted(list(set(
-            r["service"] for r in all_ranges if r.get("from_db") or is_allowed_social_sender(r["service"])
+            r.get("display_service") or r["service"] for r in all_ranges if r.get("from_db") or is_allowed_social_sender(r.get("display_service") or r["service"])
         )))
         if not services:
             await msg.reply_text("⚠ No active social media ranges available right now.", parse_mode="Markdown")
