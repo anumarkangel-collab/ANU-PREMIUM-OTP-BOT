@@ -2701,7 +2701,7 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
         selected_service = data.replace("get_srv_", "", 1)
         all_ranges = await get_live_and_managed_ranges()
 
-        matching_ranges = [r for r in all_ranges if r.get("display_service") or r["service"] == selected_service]
+        matching_ranges = [r for r in all_ranges if (r.get("display_service") or r["service"]) == selected_service]
 
         if not matching_ranges:
             await query.edit_message_text(f"⚠ No ranges found for service `{selected_service}`.", parse_mode="Markdown")
