@@ -566,23 +566,30 @@ def db_get_all_users() -> list:
         return []
 
 
+_groups_table_missing = False
+
+
 def db_add_group(chat_id: int):
     """Track group chat IDs in memory and Supabase if available."""
+    global _groups_table_missing
     known_group_ids.add(chat_id)
-    if not supabase:
+    if not supabase or _groups_table_missing:
         return
     try:
         supabase.table("groups").upsert({"chat_id": chat_id}, on_conflict="chat_id").execute()
     except Exception as e:
+        if "404" in str(e) or "PGRST205" in str(e):
+            _groups_table_missing = True
         logging.debug(f"Group table upsert skipped/failed: {e}")
 
 
 def db_get_all_groups() -> list[int]:
     """Retrieve all known group chat IDs."""
+    global _groups_table_missing
     groups = set(known_group_ids)
     if CHANNEL_CHAT_ID and CHANNEL_CHAT_ID < 0:
         groups.discard(CHANNEL_CHAT_ID)
-    if supabase:
+    if supabase and not _groups_table_missing:
         try:
             response = supabase.table("groups").select("chat_id").execute()
             if response.data:
@@ -590,6 +597,8 @@ def db_get_all_groups() -> list[int]:
                     if row.get("chat_id"):
                         groups.add(int(row["chat_id"]))
         except Exception as e:
+            if "404" in str(e) or "PGRST205" in str(e):
+                _groups_table_missing = True
             logging.debug(f"Group table select skipped/failed: {e}")
     return list(groups)
 
@@ -1461,13 +1470,15 @@ async def _send_native_table_or_fallback(
         rows_spec=rows_spec,
         detail_line=detail_line,
     )
-    use_native = os.getenv("ENABLE_NATIVE_TABLES", "true").strip().lower() in ("1", "true", "yes", "on")
+    use_native = os.getenv("ENABLE_NATIVE_TABLES", "false").strip().lower() in ("1", "true", "yes", "on")
     if use_native and getattr(bot, "token", None):
-        api_base = getattr(bot, "base_url", "https://api.telegram.org/bot").rstrip("/")
-        if api_base.endswith("/bot"):
-            api_url = f"{api_base}{bot.token}/sendRichMessage"
+        raw_base = str(getattr(bot, "base_url", "https://api.telegram.org/bot") or "https://api.telegram.org/bot").strip()
+        if f"/bot{bot.token}" in raw_base:
+            api_url = raw_base.split(f"/bot{bot.token}", 1)[0].rstrip("/") + f"/bot{bot.token}/sendRichMessage"
+        elif raw_base.rstrip("/").endswith("/bot"):
+            api_url = raw_base.rstrip("/") + f"{bot.token}/sendRichMessage"
         else:
-            api_url = f"{api_base}/bot{bot.token}/sendRichMessage"
+            api_url = f"https://api.telegram.org/bot{bot.token}/sendRichMessage"
         payload = _build_send_rich_message_payload(
             chat_id=chat_id,
             header_title=header_title,
@@ -2074,8 +2085,8 @@ def get_main_keyboard():
 
 
 async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["waiting_for_range"] = None
-    context.user_data["waiting_for_broadcast"] = False
+    (context.user_data if isinstance(context.user_data, dict) else {})["waiting_for_range"] = None
+    (context.user_data if isinstance(context.user_data, dict) else {})["waiting_for_broadcast"] = False
     user_id = update.effective_user.id
     if ADMIN_ID != 0 and user_id != ADMIN_ID:
         await update.message.reply_text(f"⛔ **Access Denied:** Your Telegram ID `{user_id}` is not configured as admin.", parse_mode="Markdown")
@@ -2113,7 +2124,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
     if data.startswith("admin_prov_"):
         prov = data.replace("admin_prov_", "")
         prov_label = "MK Network" if prov == "mknetwork" else "ZebraSMS"
-        context.user_data["admin_provider"] = prov
+        (context.user_data if isinstance(context.user_data, dict) else {})["admin_provider"] = prov
         managed_ranges = await asyncio.to_thread(db_get_managed_ranges, prov)
 
         ranges_text = "\n".join(
@@ -2140,7 +2151,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
 
     elif data == "admin_back_main":
         await query.answer()
-        context.user_data["waiting_for_range"] = None
+        (context.user_data if isinstance(context.user_data, dict) else {})["waiting_for_range"] = None
         keyboard = [
             [
                 InlineKeyboardButton("🦓 ZebraSMS", callback_data="admin_prov_zebrasms"),
@@ -2163,8 +2174,8 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
     elif data.startswith("admin_add_"):
         prov = data.replace("admin_add_", "")
         prov_label = "MK Network" if prov == "mknetwork" else "ZebraSMS"
-        context.user_data["waiting_for_range"] = prov
-        context.user_data["waiting_for_broadcast"] = False
+        (context.user_data if isinstance(context.user_data, dict) else {})["waiting_for_range"] = prov
+        (context.user_data if isinstance(context.user_data, dict) else {})["waiting_for_broadcast"] = False
         await query.message.reply_text(
             f"✍ **Send configuration for {prov_label}:**\n\n`Service | Country | Range`\n👉 *Example:* `WhatsApp | Ivory Coast | 22501XXX`",
             parse_mode="Markdown",
@@ -2205,8 +2216,8 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
 
     elif data == "admin_broadcast":
         await query.answer()
-        context.user_data["waiting_for_broadcast"] = True
-        context.user_data["waiting_for_range"] = None
+        (context.user_data if isinstance(context.user_data, dict) else {})["waiting_for_broadcast"] = True
+        (context.user_data if isinstance(context.user_data, dict) else {})["waiting_for_range"] = None
         await query.message.reply_text("📢 **Send the message you wish to broadcast:**", parse_mode="Markdown")
 
     elif data.startswith("admin_clear_"):
@@ -2605,9 +2616,9 @@ async def verify_force_join_callback(update: Update, context: ContextTypes.DEFAU
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["waiting_for_range"] = None
-    context.user_data["waiting_for_broadcast"] = False
-    context.user_data["waiting_for_2fa"] = False
+    (context.user_data if isinstance(context.user_data, dict) else {})["waiting_for_range"] = None
+    (context.user_data if isinstance(context.user_data, dict) else {})["waiting_for_broadcast"] = False
+    (context.user_data if isinstance(context.user_data, dict) else {})["waiting_for_2fa"] = False
     user_id = update.effective_user.id
     user_name = update.effective_user.first_name or "User"
     asyncio.create_task(asyncio.to_thread(db_add_user, user_id))
@@ -2640,8 +2651,8 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
         if not await enforce_force_join(update, context):
             return
 
-    if context.user_data.get("waiting_for_broadcast"):
-        context.user_data["waiting_for_broadcast"] = False
+    if (context.user_data if isinstance(context.user_data, dict) else {}).get("waiting_for_broadcast"):
+        (context.user_data if isinstance(context.user_data, dict) else {})["waiting_for_broadcast"] = False
         all_users = await asyncio.to_thread(db_get_all_users) or [user_chat_id]
         status_msg = await update.message.reply_text(f"⏳ Sending broadcast to {len(all_users)} users...")
 
@@ -2709,11 +2720,11 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
 
     menu_buttons = ("Get Number", "Active Engine", "Live Feed", "Referrals", "My Profile", "2FA Online", "Support Hub")
     if any(btn in text for btn in menu_buttons):
-        context.user_data["waiting_for_range"] = None
-        context.user_data["waiting_for_2fa"] = False
+        (context.user_data if isinstance(context.user_data, dict) else {})["waiting_for_range"] = None
+        (context.user_data if isinstance(context.user_data, dict) else {})["waiting_for_2fa"] = False
 
-    if context.user_data.get("waiting_for_2fa"):
-        context.user_data["waiting_for_2fa"] = False
+    if (context.user_data if isinstance(context.user_data, dict) else {}).get("waiting_for_2fa"):
+        (context.user_data if isinstance(context.user_data, dict) else {})["waiting_for_2fa"] = False
         secret_key = text.strip().replace(" ", "")
         try:
             totp = pyotp.TOTP(secret_key)
@@ -2725,8 +2736,8 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
             await update.message.reply_text("❌ Invalid 2FA secret key!", reply_markup=get_main_keyboard())
         return
 
-    if context.user_data.get("waiting_for_range"):
-        prov = context.user_data.get("waiting_for_range")
+    if (context.user_data if isinstance(context.user_data, dict) else {}).get("waiting_for_range"):
+        prov = (context.user_data if isinstance(context.user_data, dict) else {}).get("waiting_for_range")
 
         if text.count("|") != 2:
             await update.message.reply_text("⚠️ **Format Error!** Use: `Service | Country | Range`", parse_mode="Markdown")
@@ -2740,7 +2751,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
         c_name, detected_flag = auto_detect_country_and_flag(country, range_val)
 
         saved_ok = await asyncio.to_thread(db_add_managed_range, service, c_name, detected_flag, range_val, prov)
-        context.user_data["waiting_for_range"] = None
+        (context.user_data if isinstance(context.user_data, dict) else {})["waiting_for_range"] = None
         invalidate_liveaccess_cache()
         await get_live_and_managed_ranges(force_refresh=True)
 
@@ -2786,7 +2797,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
         await update.message.reply_text(f"👤 **User Profile**\n\n🆔 ID: `{user_chat_id}`\n📱 Active Numbers:\n{nums_text}", parse_mode="Markdown")
 
     elif "2FA Online" in text:
-        context.user_data["waiting_for_2fa"] = True
+        (context.user_data if isinstance(context.user_data, dict) else {})["waiting_for_2fa"] = True
         await update.message.reply_text("🔐 **Send your 2FA Secret Key below:**", parse_mode="Markdown")
 
     elif "Support Hub" in text:
