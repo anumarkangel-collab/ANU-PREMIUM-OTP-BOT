@@ -1322,7 +1322,7 @@ async def auto_delete_allocation_message(context: ContextTypes.DEFAULT_TYPE, cha
             logging.error(f"Error auto-deleting message after 15 min: {e}")
 
 
-def _build_native_rich_table_payload(
+def _build_send_rich_message_payload(
     chat_id: int,
     header_title: str,
     rows_spec: list[tuple[str, str, str]],
@@ -1330,8 +1330,8 @@ def _build_native_rich_table_payload(
     reply_markup: InlineKeyboardMarkup | None = None,
 ) -> dict:
     """
-    Builds a Bot API 10.1+ rich_text / block-tree payload with a native table
-    and optional custom emojis (via CUSTOM_EMOJI_MAP env var, e.g. '{"🌐":"5368324170671202286"}').
+    Builds a Telegram Bot API 10.1+ sendRichMessage (InputRichMessage) payload
+    containing a structured table block and optional custom emoji IDs via CUSTOM_EMOJI_MAP.
     """
     custom_map_raw = os.getenv("CUSTOM_EMOJI_MAP", "").strip(" '\"")
     custom_emoji_map: dict[str, str] = {}
@@ -1343,49 +1343,51 @@ def _build_native_rich_table_payload(
         except Exception:
             pass
 
-    def text_run(val: str, bold: bool = False, code: bool = False, custom_id: str | None = None) -> dict:
-        run: dict = {"type": "text", "text": val}
-        if bold:
-            run["bold"] = True
-        if code:
-            run["code"] = True
+    def rich_span(val: str, bold: bool = False, code: bool = False, custom_id: str | None = None) -> dict:
+        span: dict = {"type": "text", "text": val}
         if custom_id:
-            run["custom_emoji_id"] = custom_id
-        return run
+            span["custom_emoji_id"] = custom_id
+        if bold:
+            return {"type": "bold", "text": span}
+        if code:
+            return {"type": "code", "text": span}
+        return span
 
     table_rows = []
     for icon, label, value in rows_spec:
         icon_str = (icon or "").strip()
         icon_custom_id = custom_emoji_map.get(icon_str)
-        left_runs = []
+        left_content = []
         if icon_str:
-            left_runs.append(text_run(f"{icon_str} ", bold=True, custom_id=icon_custom_id))
-        left_runs.append(text_run(label.strip(), bold=True))
+            left_content.append(rich_span(f"{icon_str} ", bold=True, custom_id=icon_custom_id))
+        left_content.append(rich_span(label.strip(), bold=True))
 
         val_str = (value or "").strip()
-        right_runs = []
-        # Check if leading token is a flag/emoji in CUSTOM_EMOJI_MAP
+        right_content = []
         parts = val_str.split(" ", 1)
         if len(parts) == 2 and parts[0] in custom_emoji_map:
-            right_runs.append(text_run(f"{parts[0]} ", custom_id=custom_emoji_map[parts[0]]))
-            right_runs.append(text_run(parts[1], bold=(label.strip().upper() == "CODE")))
+            right_content.append(rich_span(f"{parts[0]} ", custom_id=custom_emoji_map[parts[0]]))
+            right_content.append(rich_span(parts[1], bold=(label.strip().upper() == "CODE")))
         else:
-            right_runs.append(text_run(val_str, bold=(label.strip().upper() == "CODE")))
+            right_content.append(rich_span(val_str, bold=(label.strip().upper() == "CODE")))
 
         table_rows.append([
-            {"type": "cell", "content": left_runs},
-            {"type": "cell", "content": right_runs},
+            {"type": "table_cell", "content": left_content},
+            {"type": "table_cell", "content": right_content},
         ])
 
     blocks = [
-        {"type": "paragraph", "content": [text_run(header_title, bold=True)]},
+        {"type": "paragraph", "content": [rich_span(header_title, bold=True)]},
         {"type": "table", "rows": table_rows},
-        {"type": "paragraph", "content": [text_run(f"✅ {detail_line}", code=True)]},
+        {"type": "paragraph", "content": [rich_span(f"✅ {detail_line}", code=True)]},
     ]
 
     payload: dict = {
         "chat_id": chat_id,
-        "rich_text": {"type": "document", "blocks": blocks},
+        "rich_message": {
+            "type": "rich_message",
+            "blocks": blocks,
+        },
     }
     if reply_markup:
         payload["reply_markup"] = reply_markup.to_dict()
@@ -1402,17 +1404,17 @@ async def _send_native_table_or_fallback(
     reply_markup=None,
 ) -> bool:
     """
-    Attempts to send a native Telegram table (Bot API 10.1+ rich_text) via httpx,
-    falling back seamlessly to standard Markdown if unsupported or rate-limited.
+    Calls Bot API 10.1+ sendRichMessage for a real Telegram table; automatically falls back
+    to Markdown if the Bot API server/version or client does not support sendRichMessage yet.
     """
     use_native = os.getenv("ENABLE_NATIVE_TABLES", "true").strip().lower() not in ("0", "false", "no", "off")
     if use_native and getattr(bot, "token", None):
         api_base = getattr(bot, "base_url", "https://api.telegram.org/bot").rstrip("/")
-        if not api_base.endswith("/bot"):
-            api_url = f"{api_base}/bot{bot.token}/sendMessage"
+        if api_base.endswith("/bot"):
+            api_url = f"{api_base}{bot.token}/sendRichMessage"
         else:
-            api_url = f"{api_base}{bot.token}/sendMessage"
-        payload = _build_native_rich_table_payload(
+            api_url = f"{api_base}/bot{bot.token}/sendRichMessage"
+        payload = _build_send_rich_message_payload(
             chat_id=chat_id,
             header_title=header_title,
             rows_spec=rows_spec,
@@ -1426,8 +1428,10 @@ async def _send_native_table_or_fallback(
                     data = resp.json()
                     if isinstance(data, dict) and data.get("ok"):
                         return True
+                else:
+                    logging.debug(f"sendRichMessage non-200 ({resp.status_code}): {resp.text[:200]}")
         except Exception as e:
-            logging.debug(f"Native rich table send fallback for {chat_id}: {e}")
+            logging.debug(f"sendRichMessage fallback for {chat_id}: {e}")
 
     return await _safe_send_broadcast_message(
         bot=bot,
