@@ -1151,31 +1151,39 @@ class ZebraSMSClient:
         self.headers = {
             "MAuth": api_key,
             "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         }
         self.client = httpx.AsyncClient(
             follow_redirects=True,
-            timeout=5.0,
+            timeout=httpx.Timeout(12.0, connect=8.0),
             limits=httpx.Limits(max_keepalive_connections=50, max_connections=200)
         )
 
     async def get_live_access(self, sender: str = None) -> dict:
-        try:
-            params = {"sender": sender} if sender else {}
-            response = await self.client.get(
-                f"{self.base_url}/publicapi/liveaccess",
-                headers=self.headers,
-                params=params,
-            )
-            if response.status_code != 200:
-                logging.warning(f"[zebrasms liveaccess] HTTP {response.status_code}: {response.text[:200]}")
-                return {"meta": {"code": -500, "error": f"HTTP {response.status_code}"}}
-            data = response.json()
-            if not isinstance(data, dict) or data.get("meta", {}).get("code") != 0:
-                logging.warning(f"[zebrasms liveaccess] Non-zero meta: {data}")
-            return data
-        except Exception as e:
-            logging.error(f"[zebrasms liveaccess] Request error: {e}")
-            return {"meta": {"code": -500, "error": str(e)}}
+        params = {"sender": sender} if sender else {}
+        last_err = ""
+        for attempt in range(2):
+            try:
+                response = await self.client.get(
+                    f"{self.base_url}/publicapi/liveaccess",
+                    headers=self.headers,
+                    params=params,
+                )
+                if response.status_code != 200:
+                    logging.warning(f"[zebrasms liveaccess] HTTP {response.status_code}: {response.text[:200]}")
+                    return {"meta": {"code": -500, "error": f"HTTP {response.status_code}"}}
+                data = response.json()
+                if not isinstance(data, dict) or data.get("meta", {}).get("code") != 0:
+                    logging.warning(f"[zebrasms liveaccess] Non-zero meta: {data}")
+                return data
+            except Exception as e:
+                last_err = f"{type(e).__name__}: {e!r}"
+                if attempt == 0:
+                    await asyncio.sleep(0.5)
+                    continue
+        logging.error(f"[zebrasms liveaccess] Request error: {last_err}")
+        return {"meta": {"code": -500, "error": last_err}}
 
     async def get_number(self, range_val: str) -> dict:
         try:
