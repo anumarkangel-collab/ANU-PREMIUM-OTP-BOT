@@ -1230,19 +1230,42 @@ class MKNetworkClient:
         )
 
     async def get_access_list(self, limit: int = 200, offset: int = 0) -> dict:
-        try:
-            response = await self.client.get(
-                f"{self.base_url}/access_list",
-                headers=self.headers,
-                params={"limit": limit, "offset": offset},
-            )
-            if response.status_code != 200:
-                logging.warning(f"[mknetwork access_list] HTTP {response.status_code}: {response.text[:200]}")
-                return {"meta": {"code": response.status_code, "status": "error"}}
-            return response.json()
-        except Exception as e:
-            logging.error(f"[mknetwork access_list] Request error: {e}")
-            return {"meta": {"code": -500, "status": "error", "error": str(e)}}
+        for endpoint in ("/access_list", "/radar"):
+            try:
+                response = await self.client.get(
+                    f"{self.base_url}{endpoint}",
+                    headers=self.headers,
+                    params={"limit": limit, "offset": offset},
+                )
+                if response.status_code == 404 and endpoint == "/access_list":
+                    logging.info(f"[mknetwork {endpoint}] HTTP 404, trying fallback endpoint...")
+                    continue
+                if response.status_code != 200:
+                    logging.warning(f"[mknetwork {endpoint}] HTTP {response.status_code}: {response.text[:200]}")
+                    if endpoint == "/access_list":
+                        continue
+                    return {"meta": {"code": response.status_code, "status": "error"}}
+                data = response.json()
+                if isinstance(data, dict):
+                    meta = data.get("meta")
+                    if not isinstance(meta, dict):
+                        meta = {}
+                    raw_code = meta.get("code", data.get("code"))
+                    status_str = str(meta.get("status") or data.get("status") or "").lower()
+                    if raw_code is None:
+                        if status_str in ("success", "ok", "") and ("data" in data or "rows" in data or "items" in data or "ranges" in data):
+                            meta["code"] = 200
+                    data["meta"] = meta
+                    return data
+                if isinstance(data, list):
+                    return {"meta": {"code": 200, "status": "success"}, "data": data}
+                return {"meta": {"code": -500, "status": "error"}}
+            except Exception as e:
+                logging.error(f"[mknetwork {endpoint}] Request error: {e}")
+                if endpoint == "/access_list":
+                    continue
+                return {"meta": {"code": -500, "status": "error", "error": str(e)}}
+        return {"meta": {"code": -500, "status": "error"}}
 
     async def get_number(self, range_val: str) -> dict:
         try:
@@ -1487,39 +1510,81 @@ async def _build_live_and_managed_ranges() -> list:
             ):
                 live_added += 1
 
-    # 3. Fetch live ranges from MK Network v3 (/access_list)
+    # 3. Fetch live ranges from MK Network (/access_list or /radar)
     mk_items = list(_liveaccess_cache.get("mk_access_items") or [])
     if mknetwork_client:
         mk_res = await mknetwork_client.get_access_list(limit=200, offset=0)
-        if isinstance(mk_res, dict) and mk_res.get("meta", {}).get("code") == 200:
-            raw_data = mk_res.get("data", {})
+        mk_code = mk_res.get("meta", {}).get("code") if isinstance(mk_res, dict) else None
+        if isinstance(mk_res, dict) and mk_code in (200, 0):
+            raw_data = mk_res.get("data") if "data" in mk_res else mk_res
             if isinstance(raw_data, list):
                 fetched_mk = raw_data
             elif isinstance(raw_data, dict):
-                fetched_mk = raw_data.get("rows") or raw_data.get("items") or raw_data.get("ranges") or []
+                fetched_mk = (
+                    raw_data.get("rows")
+                    or raw_data.get("items")
+                    or raw_data.get("ranges")
+                    or raw_data.get("list")
+                    or raw_data.get("data")
+                    or []
+                )
+                if isinstance(fetched_mk, dict):
+                    # Handle dict keyed by sender/service or range
+                    expanded_from_dict = []
+                    for k, v in fetched_mk.items():
+                        if isinstance(v, list):
+                            expanded_from_dict.append({"sender": k, "ranges": v})
+                        elif isinstance(v, dict):
+                            entry = dict(v)
+                            entry.setdefault("sender", k)
+                            expanded_from_dict.append(entry)
+                        elif isinstance(v, str):
+                            expanded_from_dict.append({"sender": k, "range": v})
+                    fetched_mk = expanded_from_dict
             else:
                 fetched_mk = []
             if fetched_mk:
                 mk_items = fetched_mk
                 _liveaccess_cache["mk_access_items"] = fetched_mk
-            elif mk_items:
-                logging.warning("[mknetwork access_list] Empty items returned; preserving previous MK live ranges.")
-        elif mk_items:
-            logging.warning("[mknetwork access_list] API error/rate-limit; preserving previous MK live ranges.")
+                logging.info(f"[mknetwork access_list] Fetched {len(fetched_mk)} raw entries.")
+            else:
+                logging.warning(f"[mknetwork access_list] Empty items returned; meta={mk_res.get('meta')}, keys={list(raw_data.keys()) if isinstance(raw_data, dict) else type(raw_data).__name__}")
+        else:
+            logging.warning(f"[mknetwork access_list] API error/rate-limit (code={mk_code}); preserving previous MK live ranges.")
+
+    def _extract_mk_range_and_country(rng_obj, fallback_country: str) -> tuple[str, str]:
+        if isinstance(rng_obj, dict):
+            r_val = str(
+                rng_obj.get("range")
+                or rng_obj.get("prefix")
+                or rng_obj.get("code")
+                or rng_obj.get("name")
+                or ""
+            ).strip()
+            c_val = str(rng_obj.get("country") or rng_obj.get("country_name") or fallback_country or "").strip()
+            return r_val, c_val
+        return str(rng_obj or "").strip(), fallback_country
 
     for item in mk_items:
         if not isinstance(item, dict):
             continue
-        srv = (item.get("sender") or item.get("service") or item.get("operator") or "").strip()
-        country = (item.get("country") or "").strip()
-        rng_list = item.get("ranges")
+        srv = (
+            item.get("sender")
+            or item.get("service")
+            or item.get("operator")
+            or item.get("app")
+            or ""
+        ).strip()
+        base_country = (item.get("country") or item.get("country_name") or "").strip()
+        rng_list = item.get("ranges") or item.get("prefixes")
         if isinstance(rng_list, list) and rng_list:
             for rng in rng_list:
-                if srv and is_allowed_social_sender(srv):
+                r_str, c_str = _extract_mk_range_and_country(rng, base_country)
+                if srv and r_str and is_allowed_social_sender(srv):
                     if add_range_entry(
                         srv=srv,
-                        rng=str(rng),
-                        country=country,
+                        rng=r_str,
+                        country=c_str,
                         flag="",
                         provider="mknetwork",
                         from_db=False,
@@ -1527,12 +1592,13 @@ async def _build_live_and_managed_ranges() -> list:
                     ):
                         live_added += 1
         else:
-            rng_single = str(item.get("range") or item.get("prefix") or "").strip()
-            if srv and rng_single and is_allowed_social_sender(srv):
+            rng_single_raw = item.get("range") or item.get("prefix")
+            r_str, c_str = _extract_mk_range_and_country(rng_single_raw, base_country)
+            if srv and r_str and is_allowed_social_sender(srv):
                 if add_range_entry(
                     srv=srv,
-                    rng=rng_single,
-                    country=country,
+                    rng=r_str,
+                    country=c_str,
                     flag="",
                     provider="mknetwork",
                     from_db=False,
