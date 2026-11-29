@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import random
+import json
 import time
 import pyotp
 import httpx
@@ -16,7 +17,7 @@ from telegram import (
     InlineKeyboardMarkup,
     CopyTextButton,
 )
-from telegram.error import Forbidden, RetryAfter
+from telegram.error import Forbidden, RetryAfter, BadRequest
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -39,12 +40,11 @@ CHANNEL_CHAT_ID = int(_channel_raw) if _channel_raw.lstrip("-").isdigit() else 0
 
 CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/").strip(" '\"")
 
-# VoltxSMS Public API v2009 Configuration
-VOLTXSMS_API_KEY = os.getenv("VOLTXSMS_API_KEY", "").strip(" '\"")
-VOLTXSMS_BASE_URL = os.getenv(
-    "VOLTXSMS_BASE_URL",
-    "https://api.2oo9.cloud/MXS47FLFX0U/tnevs/@public/api",
-).strip(" '\"")
+ZEBRASMS_API_KEY = os.getenv("ZEBRASMS_API_KEY", "Q32FDUSCCGF").strip(" '\"")
+ZEBRASMS_BASE_URL = os.getenv("ZEBRASMS_BASE_URL", "https://api.zebrasms.com/api/v1").strip(" '\"")
+
+MKNETWORK_API_KEY = os.getenv("MKNETWORK_API_KEY", "").strip(" '\"")
+MKNETWORK_BASE_URL = os.getenv("MKNETWORK_BASE_URL", "https://mknetworkbd.com/api/v3/public").strip(" '\"")
 
 SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "@anstans").strip(" '\"")
 
@@ -59,6 +59,57 @@ known_group_ids: set[int] = {
     if gid.strip().lstrip("-").isdigit()
 }
 
+# Force-Join Channels & Groups Configuration
+# Format in env FORCE_JOIN_CHATS (JSON list or semicolon-separated entries):
+#   JSON: [{"chat_id": -1001234567890, "url": "https://t.me/+xxxx", "title": "Main Group"}]
+#   Text: -1001234567890|https://t.me/+xxxx|Main Group; @mychannel|https://t.me/mychannel|Main Channel
+# If FORCE_JOIN_CHATS is empty, falls back automatically to CHANNEL_CHAT_ID / CHANNEL_URL and tracked groups.
+def _load_force_join_chats() -> list[dict]:
+    raw = os.getenv("FORCE_JOIN_CHATS", "").strip(" '\"")
+    parsed: list[dict] = []
+    if raw:
+        if raw.startswith("["):
+            try:
+                items = json.loads(raw)
+                if isinstance(items, list):
+                    for idx, item in enumerate(items, start=1):
+                        if not isinstance(item, dict):
+                            continue
+                        cid_raw = str(item.get("chat_id", "")).strip()
+                        if not cid_raw:
+                            continue
+                        cid = int(cid_raw) if cid_raw.lstrip("-").isdigit() else cid_raw
+                        url = str(
+                            item.get("url")
+                            or (f"https://t.me/{cid_raw.lstrip('@')}" if isinstance(cid, str) else "")
+                        ).strip()
+                        title = str(item.get("title") or f"Channel / Group {idx}").strip()
+                        if url:
+                            parsed.append({"chat_id": cid, "url": url, "title": title})
+            except Exception as e:
+                logging.error(f"Failed to parse FORCE_JOIN_CHATS JSON: {e}")
+        else:
+            for idx, entry in enumerate(raw.split(";"), start=1):
+                entry = entry.strip()
+                if not entry:
+                    continue
+                parts = [p.strip() for p in entry.split("|")]
+                cid_raw = parts[0]
+                if not cid_raw:
+                    continue
+                cid = int(cid_raw) if cid_raw.lstrip("-").isdigit() else cid_raw
+                url = parts[1] if len(parts) > 1 and parts[1] else (
+                    f"https://t.me/{cid_raw.lstrip('@')}" if isinstance(cid, str) else ""
+                )
+                title = parts[2] if len(parts) > 2 and parts[2] else f"Channel / Group {idx}"
+                if url:
+                    parsed.append({"chat_id": cid, "url": url, "title": title})
+    return parsed
+
+
+FORCE_JOIN_CHATS: list[dict] = _load_force_join_chats()
+FORCE_JOIN_ALLOWED_STATUSES = {"creator", "administrator", "member"}
+
 # Initialize Supabase Client
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY) if SUPABASE_URL and SUPABASE_KEY else None
 
@@ -69,10 +120,8 @@ logging.basicConfig(
 
 # --- Global State & Async Queue ---
 active_allocations = {}
-pending_delete_targets: dict[str, tuple[str, str]] = {}
 seen_messages = set()
-seen_voltx_otp_ids = set()
-seen_console_hits = set()
+seen_mk_sms_ids = set()
 MAX_SEEN_SIZE = 5000
 
 # 30-minute per-country broadcast state for DB-saved ranges
@@ -97,14 +146,15 @@ LIVEACCESS_CACHE_TTL_SECONDS = 45.0
 LIVEACCESS_REFRESH_INTERVAL_SECONDS = 30.0
 _liveaccess_cache = {
     "ranges": [],
-    "voltx_live_services": [],
+    "zebra_live_rows": [],
+    "mk_access_items": [],
     "updated_at": 0.0,
 }
 _liveaccess_lock = asyncio.Lock()
 
-# Fallback default ranges for VoltxSMS
-DEFAULT_RANGES_VOLTX = [
-    {"service": "WhatsApp", "country": "Ivory Coast", "flag": "🇨🇮", "range": "22501XXX", "provider": "voltxsms"},
+# Fallback default ranges for ZebraSMS
+DEFAULT_RANGES_ZEBRA = [
+    {"service": "WhatsApp", "country": "Ivory Coast", "flag": "🇨🇮", "range": "22501XXX", "provider": "zebrasms"},
 ]
 
 # --- Social Media Sender ID Filter ---
@@ -546,8 +596,8 @@ def db_get_all_groups() -> list[int]:
 def db_get_managed_ranges(provider: str = None) -> list:
     if not supabase:
         if provider:
-            return [r for r in DEFAULT_RANGES_VOLTX if r.get("provider", "voltxsms") == provider]
-        return list(DEFAULT_RANGES_VOLTX)
+            return [r for r in DEFAULT_RANGES_ZEBRA if r.get("provider", "zebrasms") == provider]
+        return list(DEFAULT_RANGES_ZEBRA)
     try:
         query = supabase.table("managed_ranges_zebra").select("*")
         if provider:
@@ -562,7 +612,7 @@ def db_get_managed_ranges(provider: str = None) -> list:
 def db_get_all_managed_ranges() -> list:
     """Retrieve all managed ranges across providers."""
     if not supabase:
-        return list(DEFAULT_RANGES_VOLTX)
+        return list(DEFAULT_RANGES_ZEBRA)
     try:
         response = supabase.table("managed_ranges_zebra").select("*").execute()
         return response.data if response.data else []
@@ -573,7 +623,7 @@ def db_get_all_managed_ranges() -> list:
 
 def db_add_managed_range(service: str, country: str, flag: str, range_val: str, provider: str) -> bool:
     if not supabase:
-        DEFAULT_RANGES_VOLTX.append({
+        DEFAULT_RANGES_ZEBRA.append({
             "service": service,
             "country": country,
             "flag": flag,
@@ -598,8 +648,8 @@ def db_add_managed_range(service: str, country: str, flag: str, range_val: str, 
 
 def db_delete_specific_range(range_val: str, service: str = None):
     if not supabase:
-        DEFAULT_RANGES_VOLTX[:] = [
-            r for r in DEFAULT_RANGES_VOLTX
+        DEFAULT_RANGES_ZEBRA[:] = [
+            r for r in DEFAULT_RANGES_ZEBRA
             if not (r.get("range") == range_val and (not service or r.get("service") == service))
         ]
         return
@@ -614,8 +664,8 @@ def db_delete_specific_range(range_val: str, service: str = None):
 
 def db_clear_managed_ranges(provider: str):
     if not supabase:
-        DEFAULT_RANGES_VOLTX[:] = [
-            r for r in DEFAULT_RANGES_VOLTX if r.get("provider", "voltxsms") != provider
+        DEFAULT_RANGES_ZEBRA[:] = [
+            r for r in DEFAULT_RANGES_ZEBRA if r.get("provider", "zebrasms") != provider
         ]
         return
     try:
@@ -911,133 +961,146 @@ def extract_code(message_text: str) -> str:
     return match.group(0) if match else "No code found"
 
 
-def normalize_rid(range_val: str) -> str:
-    """VoltxSMS expects rid as range digits WITHOUT trailing XXX (e.g., 22501XXX -> 22501)."""
-    raw = (range_val or "").strip()
-    no_xxx = re.sub(r"x+$", "", raw, flags=re.IGNORECASE)
-    digits = re.sub(r"\D", "", no_xxx)
-    return digits or re.sub(r"\D", "", raw)
+# --- ZebraSMS API Client ---
 
-
-def _extract_data_dict(res: object) -> dict:
-    if not isinstance(res, dict):
-        return {}
-    data = res.get("data")
-    if isinstance(data, list) and data and isinstance(data[0], dict):
-        return data[0]
-    return data if isinstance(data, dict) else {}
-
-
-# --- VoltxSMS API Client ---
-
-class VoltxSMSClient:
-    """
-    Client for VoltxSMS Public API (token-authenticated JSON endpoints):
-    - Header: mauthapi: <your_api_key>
-    - POST /getnum -> {"rid": "<digits without XXX>"}
-    - GET /liveaccess -> {"meta": ..., "data": {"services": [{"sid": ..., "last_at": ..., "ranges": [...]}]}}
-    - GET /success-otp -> {"meta": ..., "data": {"otps": [{"otp_id": ..., "number": ..., "message": ..., "time": ...}]}}
-    - GET /console -> {"meta": ..., "data": {"hits": [{"range": ..., "sid": ..., "message": ..., "time": ...}]}}
-    """
-
-    def __init__(self, api_key: str, base_url: str = VOLTXSMS_BASE_URL):
-        self.base_url = base_url.rstrip("/")
+class ZebraSMSClient:
+    def __init__(self, api_key: str):
+        self.base_url = ZEBRASMS_BASE_URL.rstrip("/")
         self.headers = {
-            "mauthapi": api_key,
+            "MAuth": api_key,
             "Content-Type": "application/json",
         }
         self.client = httpx.AsyncClient(
             follow_redirects=True,
-            timeout=8.0,
-            limits=httpx.Limits(max_keepalive_connections=50, max_connections=200),
+            timeout=5.0,
+            limits=httpx.Limits(max_keepalive_connections=50, max_connections=200)
         )
 
-    def _is_ok(self, data: object) -> bool:
-        if not isinstance(data, dict):
-            return False
-        meta = data.get("meta") or {}
-        code = meta.get("code")
-        status = str(meta.get("status") or "").lower()
-        return code in (0, 200) or status in ("ok", "success")
+    async def get_live_access(self, sender: str = None) -> dict:
+        try:
+            params = {"sender": sender} if sender else {}
+            response = await self.client.get(
+                f"{self.base_url}/publicapi/liveaccess",
+                headers=self.headers,
+                params=params,
+            )
+            if response.status_code != 200:
+                logging.warning(f"[zebrasms liveaccess] HTTP {response.status_code}: {response.text[:200]}")
+                return {"meta": {"code": -500, "error": f"HTTP {response.status_code}"}}
+            data = response.json()
+            if not isinstance(data, dict) or data.get("meta", {}).get("code") != 0:
+                logging.warning(f"[zebrasms liveaccess] Non-zero meta: {data}")
+            return data
+        except Exception as e:
+            logging.error(f"[zebrasms liveaccess] Request error: {e}")
+            return {"meta": {"code": -500, "error": str(e)}}
 
-    async def get_live_access(self) -> dict:
+    async def get_number(self, range_val: str) -> dict:
+        try:
+            payload = {"range": range_val}
+            response = await self.client.post(
+                f"{self.base_url}/publicapi/getnum",
+                headers=self.headers,
+                json=payload,
+            )
+            print(f"ZebraSMS getnum Response [{response.status_code}]: {response.text}")
+            if response.status_code != 200:
+                return {"meta": {"code": -500, "error": f"HTTP {response.status_code}"}}
+            return response.json()
+        except Exception as e:
+            print(f"ZebraSMS getnum Exception: {e}")
+            return {"meta": {"code": -500, "error": str(e)}}
+
+    async def get_updates(self) -> dict:
         try:
             response = await self.client.get(
-                f"{self.base_url}/liveaccess",
+                f"{self.base_url}/publicapi/getupdate",
                 headers=self.headers,
             )
             if response.status_code != 200:
-                logging.warning(f"[voltxsms liveaccess] HTTP {response.status_code}: {response.text[:200]}")
-                return {"meta": {"code": response.status_code, "status": "error"}}
-            data = response.json()
-            if not self._is_ok(data):
-                logging.warning(f"[voltxsms liveaccess] Non-ok meta: {data}")
-            return data
+                return {"meta": {"code": -500, "error": f"HTTP {response.status_code}"}}
+            return response.json()
         except Exception as e:
-            logging.error(f"[voltxsms liveaccess] Request error: {e}")
+            return {"meta": {"code": -500, "error": str(e)}}
+
+
+# --- MK Network API v3 Client ---
+
+class MKNetworkClient:
+    def __init__(self, api_key: str):
+        self.base_url = MKNETWORK_BASE_URL.rstrip("/")
+        self.headers = {
+            "mknetwork-key": api_key,
+            "Content-Type": "application/json",
+        }
+        self.client = httpx.AsyncClient(
+            follow_redirects=True,
+            timeout=6.0,
+            limits=httpx.Limits(max_keepalive_connections=50, max_connections=200),
+        )
+
+    async def get_access_list(self, limit: int = 200, offset: int = 0) -> dict:
+        try:
+            response = await self.client.get(
+                f"{self.base_url}/access_list",
+                headers=self.headers,
+                params={"limit": limit, "offset": offset},
+            )
+            if response.status_code != 200:
+                logging.warning(f"[mknetwork access_list] HTTP {response.status_code}: {response.text[:200]}")
+                return {"meta": {"code": response.status_code, "status": "error"}}
+            return response.json()
+        except Exception as e:
+            logging.error(f"[mknetwork access_list] Request error: {e}")
             return {"meta": {"code": -500, "status": "error", "error": str(e)}}
 
     async def get_number(self, range_val: str) -> dict:
         try:
-            rid = normalize_rid(range_val)
-            payload = {"rid": rid}
+            payload = {"range": range_val}
             response = await self.client.post(
-                f"{self.base_url}/getnum",
+                f"{self.base_url}/getnum/number",
                 headers=self.headers,
                 json=payload,
             )
-            logging.info(f"[voltxsms getnum] rid={rid} HTTP {response.status_code}: {response.text[:300]}")
+            print(f"MKNetwork getnum Response [{response.status_code}]: {response.text}")
             if response.status_code != 200:
-                return {"meta": {"code": response.status_code, "status": "error", "raw": response.text[:200]}}
-            return response.json()
-        except Exception as e:
-            logging.error(f"[voltxsms getnum] Exception: {e}")
-            return {"meta": {"code": -500, "status": "error", "error": str(e)}}
-
-    async def get_success_otp(self) -> dict:
-        try:
-            response = await self.client.get(
-                f"{self.base_url}/success-otp",
-                headers=self.headers,
-            )
-            if response.status_code != 200:
-                logging.warning(f"[voltxsms success-otp] HTTP {response.status_code}: {response.text[:200]}")
                 return {"meta": {"code": response.status_code, "status": "error"}}
             return response.json()
         except Exception as e:
-            logging.error(f"[voltxsms success-otp] Request error: {e}")
+            print(f"MKNetwork getnum Exception: {e}")
             return {"meta": {"code": -500, "status": "error", "error": str(e)}}
 
-    async def get_console(self) -> dict:
+    async def check_status(self, request_ids: list[int]) -> dict:
+        if not request_ids:
+            return {"meta": {"code": 200, "status": "success"}, "data": {"results": []}}
         try:
-            response = await self.client.get(
-                f"{self.base_url}/console",
+            payload = {"request_ids": request_ids[:100]}
+            response = await self.client.post(
+                f"{self.base_url}/check/status",
                 headers=self.headers,
+                json=payload,
             )
             if response.status_code != 200:
-                logging.warning(f"[voltxsms console] HTTP {response.status_code}: {response.text[:200]}")
+                logging.warning(f"[mknetwork check/status] HTTP {response.status_code}: {response.text[:200]}")
                 return {"meta": {"code": response.status_code, "status": "error"}}
             return response.json()
         except Exception as e:
-            logging.error(f"[voltxsms console] Request error: {e}")
+            logging.error(f"[mknetwork check/status] Request error: {e}")
             return {"meta": {"code": -500, "status": "error", "error": str(e)}}
 
 
-voltxsms_client = VoltxSMSClient(VOLTXSMS_API_KEY, VOLTXSMS_BASE_URL) if VOLTXSMS_API_KEY else None
-if not voltxsms_client:
-    logging.warning("[voltxsms] VOLTXSMS_API_KEY is not set; live VoltxSMS API calls are disabled.")
-else:
-    logging.info(f"[voltxsms] Client initialized with base_url={VOLTXSMS_BASE_URL}")
+zebrasms_client = ZebraSMSClient(ZEBRASMS_API_KEY) if ZEBRASMS_API_KEY else None
+mknetwork_client = MKNetworkClient(MKNETWORK_API_KEY) if MKNETWORK_API_KEY else None
 
 
 async def _build_live_and_managed_ranges() -> list:
     """
-    Combines saved DB/fallback ranges with live ranges from VoltxSMS /liveaccess:
+    Combines saved DB/fallback ranges with live ranges from ZebraSMS and MK Network v3:
     - Keeps both DB managed ranges and live auto-ranges without DB ranges starving live slots.
-    - Retains last known live services if a single API poll fails or returns empty.
-    - Keeps exact sender/service casing.
-    - Ignores duplicate ranges for the same service.
-    - Caps live auto-ranges at 10 per service while keeping saved DB ranges visible.
+    - Retains last known live rows if a single API poll fails or returns empty.
+    - Keeps exact sender casing (does not combine 'FACEBOOK' and 'Facebook').
+    - Ignores duplicate ranges for the same sender ID.
+    - Caps live auto-ranges at 10 per sender ID while keeping saved DB ranges visible.
     """
     per_sender_ranges = {}
     per_sender_seen = {}
@@ -1076,7 +1139,7 @@ async def _build_live_and_managed_ranges() -> list:
             "country": c_name,
             "flag": flag if flag and flag != "🌐" else detected_flag,
             "range": rng_clean,
-            "provider": provider or "voltxsms",
+            "provider": provider or "zebrasms",
             "from_db": from_db,
         })
         return True
@@ -1089,48 +1152,97 @@ async def _build_live_and_managed_ranges() -> list:
             rng=r.get("range", ""),
             country=r.get("country", ""),
             flag=r.get("flag", ""),
-            provider=r.get("provider", "voltxsms"),
+            provider=r.get("provider", "zebrasms"),
             from_db=True,
             enforce_cap=False,
         )
 
-    # 2. Fetch live ranges from VoltxSMS (/liveaccess) -> data.services[].{sid, ranges}
-    live_services = list(_liveaccess_cache.get("voltx_live_services") or [])
-    if voltxsms_client:
-        res = await voltxsms_client.get_live_access()
-        if voltxsms_client._is_ok(res):
-            data_dict = _extract_data_dict(res)
-            fetched_services = data_dict.get("services") or []
-            if fetched_services:
-                live_services = fetched_services
-                _liveaccess_cache["voltx_live_services"] = fetched_services
-            elif live_services:
-                logging.warning("[voltxsms liveaccess] Empty services returned; preserving previous live ranges.")
-        elif live_services:
-            logging.warning("[voltxsms liveaccess] API error/rate-limit; preserving previous live ranges.")
+    # 2. Fetch live ranges from ZebraSMS (/publicapi/liveaccess)
+    zebra_live_rows = list(_liveaccess_cache.get("zebra_live_rows") or [])
+    if zebrasms_client:
+        res = await zebrasms_client.get_live_access()
+        if isinstance(res, dict) and res.get("meta", {}).get("code") == 0:
+            fetched_rows = res.get("data", {}).get("rows", []) or []
+            if fetched_rows:
+                zebra_live_rows = fetched_rows
+                _liveaccess_cache["zebra_live_rows"] = fetched_rows
+            elif zebra_live_rows:
+                logging.warning("[zebrasms liveaccess] Empty rows returned; preserving previous live ranges.")
+        elif zebra_live_rows:
+            logging.warning("[zebrasms liveaccess] API error/rate-limit; preserving previous live ranges.")
 
     live_added = 0
-    for svc_row in live_services:
-        if not isinstance(svc_row, dict):
-            continue
-        srv = (svc_row.get("sid") or svc_row.get("service") or svc_row.get("sender") or "").strip()
+    for row in zebra_live_rows:
+        srv = (row.get("sender") or "").strip()
         if not srv or not is_allowed_social_sender(srv):
             continue
-        rng_list = svc_row.get("ranges") or svc_row.get("rangas") or []
-        for rng in rng_list:
+        for rng in (row.get("ranges") or []):
             if add_range_entry(
                 srv=srv,
                 rng=str(rng),
                 country="",
                 flag="",
-                provider="voltxsms",
+                provider="zebrasms",
                 from_db=False,
                 enforce_cap=True,
             ):
                 live_added += 1
 
+    # 3. Fetch live ranges from MK Network v3 (/access_list)
+    mk_items = list(_liveaccess_cache.get("mk_access_items") or [])
+    if mknetwork_client:
+        mk_res = await mknetwork_client.get_access_list(limit=200, offset=0)
+        if isinstance(mk_res, dict) and mk_res.get("meta", {}).get("code") == 200:
+            raw_data = mk_res.get("data", {})
+            if isinstance(raw_data, list):
+                fetched_mk = raw_data
+            elif isinstance(raw_data, dict):
+                fetched_mk = raw_data.get("rows") or raw_data.get("items") or raw_data.get("ranges") or []
+            else:
+                fetched_mk = []
+            if fetched_mk:
+                mk_items = fetched_mk
+                _liveaccess_cache["mk_access_items"] = fetched_mk
+            elif mk_items:
+                logging.warning("[mknetwork access_list] Empty items returned; preserving previous MK live ranges.")
+        elif mk_items:
+            logging.warning("[mknetwork access_list] API error/rate-limit; preserving previous MK live ranges.")
+
+    for item in mk_items:
+        if not isinstance(item, dict):
+            continue
+        srv = (item.get("sender") or item.get("service") or item.get("operator") or "").strip()
+        country = (item.get("country") or "").strip()
+        rng_list = item.get("ranges")
+        if isinstance(rng_list, list) and rng_list:
+            for rng in rng_list:
+                if srv and is_allowed_social_sender(srv):
+                    if add_range_entry(
+                        srv=srv,
+                        rng=str(rng),
+                        country=country,
+                        flag="",
+                        provider="mknetwork",
+                        from_db=False,
+                        enforce_cap=True,
+                    ):
+                        live_added += 1
+        else:
+            rng_single = str(item.get("range") or item.get("prefix") or "").strip()
+            if srv and rng_single and is_allowed_social_sender(srv):
+                if add_range_entry(
+                    srv=srv,
+                    rng=rng_single,
+                    country=country,
+                    flag="",
+                    provider="mknetwork",
+                    from_db=False,
+                    enforce_cap=True,
+                ):
+                    live_added += 1
+
     logging.info(
-        f"[ranges] voltx_services={len(live_services)}, "
+        f"[ranges] zebra_rows={len(zebra_live_rows)}, mk_items={len(mk_items)}, "
         f"db_rows={len(managed_rows)}, live_added={live_added}"
     )
 
@@ -1199,17 +1311,130 @@ async def build_channel_keyboard(bot, otp_code: str, include_bot_button: bool = 
     ])
 
 
-async def auto_delete_allocation_message(context: ContextTypes.DEFAULT_TYPE, chat_id: int, message_id: int, alloc_keys: list[str]):
-    """Waits 15 minutes (900 seconds) and removes allocations + deletes the message if still active."""
+async def auto_delete_allocation_message(context: ContextTypes.DEFAULT_TYPE, chat_id: int, message_id: int, alloc_key: str):
+    """Waits 15 minutes (900 seconds) and deletes the message if no OTP arrived."""
     await asyncio.sleep(900)
-    remaining_active = [k for k in alloc_keys if k in active_allocations]
-    if remaining_active:
-        for k in remaining_active:
-            active_allocations.pop(k, None)
+    if alloc_key in active_allocations:
+        active_allocations.pop(alloc_key, None)
         try:
             await context.bot.delete_message(chat_id=chat_id, message_id=message_id)
         except Exception as e:
             logging.error(f"Error auto-deleting message after 15 min: {e}")
+
+
+def _build_native_rich_table_payload(
+    chat_id: int,
+    header_title: str,
+    rows_spec: list[tuple[str, str, str]],
+    detail_line: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> dict:
+    """
+    Builds a Bot API 10.1+ rich_text / block-tree payload with a native table
+    and optional custom emojis (via CUSTOM_EMOJI_MAP env var, e.g. '{"🌐":"5368324170671202286"}').
+    """
+    custom_map_raw = os.getenv("CUSTOM_EMOJI_MAP", "").strip(" '\"")
+    custom_emoji_map: dict[str, str] = {}
+    if custom_map_raw:
+        try:
+            parsed_map = json.loads(custom_map_raw)
+            if isinstance(parsed_map, dict):
+                custom_emoji_map = {str(k): str(v) for k, v in parsed_map.items() if k and v}
+        except Exception:
+            pass
+
+    def text_run(val: str, bold: bool = False, code: bool = False, custom_id: str | None = None) -> dict:
+        run: dict = {"type": "text", "text": val}
+        if bold:
+            run["bold"] = True
+        if code:
+            run["code"] = True
+        if custom_id:
+            run["custom_emoji_id"] = custom_id
+        return run
+
+    table_rows = []
+    for icon, label, value in rows_spec:
+        icon_str = (icon or "").strip()
+        icon_custom_id = custom_emoji_map.get(icon_str)
+        left_runs = []
+        if icon_str:
+            left_runs.append(text_run(f"{icon_str} ", bold=True, custom_id=icon_custom_id))
+        left_runs.append(text_run(label.strip(), bold=True))
+
+        val_str = (value or "").strip()
+        right_runs = []
+        # Check if leading token is a flag/emoji in CUSTOM_EMOJI_MAP
+        parts = val_str.split(" ", 1)
+        if len(parts) == 2 and parts[0] in custom_emoji_map:
+            right_runs.append(text_run(f"{parts[0]} ", custom_id=custom_emoji_map[parts[0]]))
+            right_runs.append(text_run(parts[1], bold=(label.strip().upper() == "CODE")))
+        else:
+            right_runs.append(text_run(val_str, bold=(label.strip().upper() == "CODE")))
+
+        table_rows.append([
+            {"type": "cell", "content": left_runs},
+            {"type": "cell", "content": right_runs},
+        ])
+
+    blocks = [
+        {"type": "paragraph", "content": [text_run(header_title, bold=True)]},
+        {"type": "table", "rows": table_rows},
+        {"type": "paragraph", "content": [text_run(f"✅ {detail_line}", code=True)]},
+    ]
+
+    payload: dict = {
+        "chat_id": chat_id,
+        "rich_text": {"type": "document", "blocks": blocks},
+    }
+    if reply_markup:
+        payload["reply_markup"] = reply_markup.to_dict()
+    return payload
+
+
+async def _send_native_table_or_fallback(
+    bot,
+    chat_id: int,
+    header_title: str,
+    rows_spec: list[tuple[str, str, str]],
+    detail_line: str,
+    fallback_text: str,
+    reply_markup=None,
+) -> bool:
+    """
+    Attempts to send a native Telegram table (Bot API 10.1+ rich_text) via httpx,
+    falling back seamlessly to standard Markdown if unsupported or rate-limited.
+    """
+    use_native = os.getenv("ENABLE_NATIVE_TABLES", "true").strip().lower() not in ("0", "false", "no", "off")
+    if use_native and getattr(bot, "token", None):
+        api_base = getattr(bot, "base_url", "https://api.telegram.org/bot").rstrip("/")
+        if not api_base.endswith("/bot"):
+            api_url = f"{api_base}/bot{bot.token}/sendMessage"
+        else:
+            api_url = f"{api_base}{bot.token}/sendMessage"
+        payload = _build_native_rich_table_payload(
+            chat_id=chat_id,
+            header_title=header_title,
+            rows_spec=rows_spec,
+            detail_line=detail_line,
+            reply_markup=reply_markup,
+        )
+        try:
+            async with httpx.AsyncClient(timeout=6.0) as client:
+                resp = await client.post(api_url, json=payload)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if isinstance(data, dict) and data.get("ok"):
+                        return True
+        except Exception as e:
+            logging.debug(f"Native rich table send fallback for {chat_id}: {e}")
+
+    return await _safe_send_broadcast_message(
+        bot=bot,
+        chat_id=chat_id,
+        text=fallback_text,
+        reply_markup=reply_markup,
+    )
 
 
 async def _safe_send_broadcast_message(
@@ -1282,7 +1507,7 @@ async def maybe_broadcast_db_range_country_alert(
 
     masked_num = mask_phone_number(target_number)
     db_range_val = (matched_db_range.get("range") or "").strip()
-    db_provider = (matched_db_range.get("provider") or "voltxsms").strip()
+    db_provider = (matched_db_range.get("provider") or "zebrasms").strip()
     sender_label = (sender or "OTP").strip()
     country_label = (resolved_country or "Unknown").strip()
     flag_label = (resolved_flag or "🌐").strip()
@@ -1329,11 +1554,21 @@ async def maybe_broadcast_db_range_country_alert(
             target_chats.append(uid)
             seen_targets.add(uid)
 
+    alert_rows_spec = [
+        ("🌐", "COUNTRY", f"{flag_label} {country_label}"),
+        ("🔢", "RANGE", db_range_val),
+        ("»", "NUMBER", masked_num),
+        ("👤", "SENDER", sender_label),
+        ("❤", "CODE", code_label),
+    ]
     for chat_target in target_chats:
-        await _safe_send_broadcast_message(
+        await _send_native_table_or_fallback(
             bot=app.bot,
             chat_id=chat_target,
-            text=alert_text,
+            header_title="🌍 NEW COUNTRY 30 min 🌍",
+            rows_spec=alert_rows_spec,
+            detail_line=alert_detail_line,
+            fallback_text=alert_text,
             reply_markup=alert_keyboard,
         )
         await asyncio.sleep(0.04)
@@ -1373,12 +1608,22 @@ async def cmd_test_sms(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         channel_keyboard = await build_channel_keyboard(context.bot, code, include_bot_button=True)
         try:
-            await context.bot.send_message(
+            test_rows_spec = [
+                ("»", "NUMBER", masked_num),
+                ("🌐", "COUNTRY", f"{flag_label} {country_label}"),
+                ("❤", "CODE", code_label),
+            ]
+            sent_ok = await _send_native_table_or_fallback(
+                bot=context.bot,
                 chat_id=CHANNEL_CHAT_ID,
-                text=channel_text,
-                parse_mode="Markdown",
+                header_title=f"📢 {sender_label} • OTP • RCV",
+                rows_spec=test_rows_spec,
+                detail_line=channel_detail_line,
+                fallback_text=channel_text,
                 reply_markup=channel_keyboard,
             )
+            if not sent_ok:
+                raise RuntimeError("Telegram rejected channel message")
             await update.message.reply_text("✅ Test message successfully sent to Channel!")
         except Exception as err:
             await update.message.reply_text(f"❌ Failed to send to Channel: `{err}`", parse_mode="Markdown")
@@ -1395,7 +1640,6 @@ async def cmd_test_sms(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     )
 
-
 async def forward_otp_to_groups(
     app,
     target_number: str,
@@ -1405,7 +1649,7 @@ async def forward_otp_to_groups(
     otp_code: str,
     msg_text: str,
 ):
-    """Forwards received OTPs to tracked/configured groups in a clean table-like monospace layout."""
+    """Forwards received OTPs to tracked/configured groups in a clean table-like monospace layout matching the screenshot."""
     group_chats: list[int] = []
     seen_groups: set[int] = set()
 
@@ -1424,6 +1668,7 @@ async def forward_otp_to_groups(
     code_label = str(otp_code or "").strip()
     sms_body = (msg_text or "").strip()
 
+    # Align labels & values in a monospace table block so it renders cleanly on mobile Telegram
     col1_w = 8
     table_lines = [
         f"» {'NUMBER':<{col1_w}} | {masked_num}",
@@ -1455,11 +1700,19 @@ async def forward_otp_to_groups(
     ])
     group_keyboard = InlineKeyboardMarkup(keyboard_rows)
 
+    group_rows_spec = [
+        ("»", "NUMBER", masked_num),
+        ("🌐", "COUNTRY", f"{flag_label} {country_label}"),
+        ("❤", "CODE", code_label),
+    ]
     for gid in group_chats:
-        await _safe_send_broadcast_message(
+        await _send_native_table_or_fallback(
             bot=app.bot,
             chat_id=gid,
-            text=group_text,
+            header_title=f"⚡ {sender_label} • OTP • RCV ⚡",
+            rows_spec=group_rows_spec,
+            detail_line=detail_line,
+            fallback_text=group_text,
             reply_markup=group_keyboard,
         )
         await asyncio.sleep(0.04)
@@ -1484,6 +1737,7 @@ async def dispatch_consumer_loop(app):
             user_chat_id = allocation_info["chat_id"]
             country_name = allocation_info["country"]
             flag_icon = allocation_info["flag"]
+            user_fname = allocation_info.get("first_name", "User")
 
             dm_text = f"📱 `{target_number}`"
 
@@ -1518,7 +1772,20 @@ async def dispatch_consumer_loop(app):
                 )
                 channel_keyboard = await build_channel_keyboard(app.bot, otp_code, include_bot_button=True)
                 try:
-                    await app.bot.send_message(chat_id=CHANNEL_CHAT_ID, text=channel_text, parse_mode="Markdown", reply_markup=channel_keyboard)
+                    consumer_rows_spec = [
+                        ("»", "NUMBER", masked_num),
+                        ("🌐", "COUNTRY", f"{flag_label} {country_label}"),
+                        ("❤", "CODE", code_label),
+                    ]
+                    await _send_native_table_or_fallback(
+                        bot=app.bot,
+                        chat_id=CHANNEL_CHAT_ID,
+                        header_title=f"📢 {sender_label} • OTP • RCV",
+                        rows_spec=consumer_rows_spec,
+                        detail_line=channel_detail_line,
+                        fallback_text=channel_text,
+                        reply_markup=channel_keyboard,
+                    )
                 except Exception as err:
                     logging.error(f"Failed to post to channel: {err}")
 
@@ -1557,48 +1824,94 @@ async def dispatch_otp(app, allocation_info, target_number, otp_code, sender, ms
     await otp_dispatch_queue.put((allocation_info, target_number, otp_code, sender, msg_text))
 
 
-# --- Global Checker Loop polling VoltxSMS /success-otp ---
-async def global_voltxsms_poller(app):
-    """Polls VoltxSMS /success-otp endpoint and dispatches OTPs for numbers allocated to this bot/user."""
+# --- Global Checker Loops polling ZebraSMS and MK Network v3 ---
+async def global_zebrasms_poller(app):
+    """Polls ZebraSMS /publicapi/getupdate endpoint and dispatches messages to matching active allocations."""
     while True:
         try:
-            if voltxsms_client:
-                res = await voltxsms_client.get_success_otp()
-                if voltxsms_client._is_ok(res):
-                    data_dict = _extract_data_dict(res)
-                    otps = data_dict.get("otps") or []
-                    for item in otps:
-                        if not isinstance(item, dict):
-                            continue
-                        otp_id = str(item.get("otp_id") or "").strip()
-                        if otp_id:
-                            if len(seen_voltx_otp_ids) > MAX_SEEN_SIZE:
-                                seen_voltx_otp_ids.clear()
-                            if otp_id in seen_voltx_otp_ids:
-                                continue
-                            seen_voltx_otp_ids.add(otp_id)
-
-                        if not active_allocations:
-                            continue
-
-                        raw_num = str(item.get("number") or "").strip()
-                        target_num = raw_num if raw_num.startswith("+") else (f"+{raw_num}" if raw_num else "")
-                        msg_text = str(item.get("message") or "")
+            if zebrasms_client and active_allocations:
+                res = await zebrasms_client.get_updates()
+                if isinstance(res, dict) and res.get("meta", {}).get("code") == 0:
+                    rows = res.get("data", {}).get("rows", []) or []
+                    for row in rows:
+                        target_num = row.get("number") or ""
+                        msg_text = row.get("message", "")
+                        sender = row.get("sender", "UNKNOWN")
                         otp_code = extract_code(msg_text)
 
                         for alloc_key, info in list(active_allocations.items()):
-                            alloc_num = str(info.get("number") or "")
-                            if alloc_num and (
-                                alloc_num == target_num
-                                or alloc_num.lstrip("+") == target_num.lstrip("+")
-                            ):
-                                sender = str(info.get("service") or "OTP")
-                                await dispatch_otp(app, info, target_num or alloc_num, otp_code, sender, msg_text)
+                            if info.get("provider", "zebrasms") != "zebrasms":
+                                continue
+                            alloc_num = info.get("number") or ""
+                            if alloc_num == target_num or alloc_num.replace("+", "") == target_num.replace("+", ""):
+                                await dispatch_otp(app, info, target_num, otp_code, sender, msg_text)
                                 active_allocations.pop(alloc_key, None)
         except Exception as e:
-            logging.error(f"Error in VoltxSMS poller: {e}")
+            logging.error(f"Error in ZebraSMS global poller: {e}")
 
-        await asyncio.sleep(5.0)
+        await asyncio.sleep(2.0)
+
+
+async def global_mknetwork_poller(app):
+    """Polls MK Network v3 /check/status in batches for active MK allocations and deduplicates by sms_id."""
+    while True:
+        try:
+            if mknetwork_client and active_allocations:
+                mk_entries = [
+                    (alloc_key, info)
+                    for alloc_key, info in list(active_allocations.items())
+                    if info.get("provider") == "mknetwork" and info.get("request_id") is not None
+                ]
+                if mk_entries:
+                    id_to_alloc = {int(info["request_id"]): (alloc_key, info) for alloc_key, info in mk_entries}
+                    request_ids = list(id_to_alloc.keys())
+
+                    for idx in range(0, len(request_ids), 100):
+                        batch_ids = request_ids[idx:idx + 100]
+                        res = await mknetwork_client.check_status(batch_ids)
+                        if isinstance(res, dict) and res.get("meta", {}).get("code") == 200:
+                            results = res.get("data", {}).get("results", []) or []
+                            for item in results:
+                                req_id = item.get("request_id")
+                                status = (item.get("status") or "").lower()
+                                target_num = item.get("number") or f"+{item.get('full_number', '')}"
+                                match = id_to_alloc.get(int(req_id)) if req_id is not None else None
+                                if not match:
+                                    continue
+                                alloc_key, info = match
+
+                                if status in ("expired", "not_found"):
+                                    active_allocations.pop(alloc_key, None)
+                                    continue
+
+                                messages = item.get("messages") or []
+                                if messages:
+                                    for m in messages:
+                                        sms_id = str(m.get("sms_id") or "")
+                                        if sms_id:
+                                            if len(seen_mk_sms_ids) > MAX_SEEN_SIZE:
+                                                seen_mk_sms_ids.clear()
+                                            if sms_id in seen_mk_sms_ids:
+                                                continue
+                                            seen_mk_sms_ids.add(sms_id)
+                                        m_text = m.get("full_sms") or m.get("message") or ""
+                                        m_otp = str(m.get("otp_code") or extract_code(m_text))
+                                        m_sender = str(m.get("sender") or info.get("service") or "MKNETWORK")
+                                        await dispatch_otp(app, info, target_num, m_otp, m_sender, m_text)
+                                elif status in ("success", "multiple"):
+                                    full_sms = item.get("full_sms") or ""
+                                    otp_val = str(item.get("otp_code") or extract_code(full_sms))
+                                    sender_val = str(item.get("sender") or info.get("service") or "MKNETWORK")
+                                    dedupe_key = f"{req_id}_{otp_val}_{full_sms}"
+                                    if dedupe_key not in seen_mk_sms_ids:
+                                        if len(seen_mk_sms_ids) > MAX_SEEN_SIZE:
+                                            seen_mk_sms_ids.clear()
+                                        seen_mk_sms_ids.add(dedupe_key)
+                                        await dispatch_otp(app, info, target_num, otp_val, sender_val, full_sms)
+        except Exception as e:
+            logging.error(f"Error in MKNetwork global poller: {e}")
+
+        await asyncio.sleep(3.5)
 
 
 async def fake_sms_generator_loop(app):
@@ -1637,7 +1950,20 @@ async def fake_sms_generator_loop(app):
                     )
                     channel_keyboard = await build_channel_keyboard(app.bot, otp, include_bot_button=True)
                     try:
-                        await app.bot.send_message(chat_id=CHANNEL_CHAT_ID, text=channel_text, parse_mode="Markdown", reply_markup=channel_keyboard)
+                        fake_rows_spec = [
+                            ("»", "NUMBER", masked_num),
+                            ("🌐", "COUNTRY", f"{flag_label} {country_label}"),
+                            ("❤", "CODE", code_label),
+                        ]
+                        await _send_native_table_or_fallback(
+                            bot=app.bot,
+                            chat_id=CHANNEL_CHAT_ID,
+                            header_title=f"📢 {sender_label} • OTP • RCV",
+                            rows_spec=fake_rows_spec,
+                            detail_line=fake_detail_line,
+                            fallback_text=channel_text,
+                            reply_markup=channel_keyboard,
+                        )
                     except Exception as err:
                         logging.error(f"Failed to post simulated SMS: {err}")
 
@@ -1696,19 +2022,20 @@ async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     keyboard = [
         [
-            InlineKeyboardButton("⚡ VoltxSMS", callback_data="admin_prov_voltxsms"),
-            InlineKeyboardButton("🧪 Toggle Fake SMS 🟠", callback_data="admin_toggle_fake"),
+            InlineKeyboardButton("🦓 ZebraSMS", callback_data="admin_prov_zebrasms"),
+            InlineKeyboardButton("🌐 MK Network", callback_data="admin_prov_mknetwork"),
         ],
         [
+            InlineKeyboardButton("🧪 Toggle Fake SMS 🟠", callback_data="admin_toggle_fake"),
             InlineKeyboardButton("📢 Broadcast Msg 🔵", callback_data="admin_broadcast"),
-        ],
+        ]
     ]
 
     fake_status = "🟢 ON" if fake_otp_settings["enabled"] else "🔴 OFF"
     admin_msg = (
         f"🛠 **Admin Configuration Panel** 🛠\n\n"
         f"🧪 **Fake SMS Simulation:** {fake_status} (Interval: {fake_otp_settings['interval']}s)\n\n"
-        f"👇 *Select an option below:*"
+        f"👇 *Select a provider to manage ranges or toggle settings:*"
     )
     await update.message.reply_text(admin_msg, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard))
 
@@ -1723,8 +2050,8 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
     data = query.data
 
     if data.startswith("admin_prov_"):
-        prov = data.replace("admin_prov_", "") or "voltxsms"
-        prov_label = "VoltxSMS"
+        prov = data.replace("admin_prov_", "")
+        prov_label = "MK Network" if prov == "mknetwork" else "ZebraSMS"
         context.user_data["admin_provider"] = prov
         managed_ranges = await asyncio.to_thread(db_get_managed_ranges, prov)
 
@@ -1744,8 +2071,8 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             ],
             [
                 InlineKeyboardButton("⚠️ Clear All 🟠", callback_data=f"admin_clear_{prov}"),
-                InlineKeyboardButton("🔙 Back", callback_data="admin_back_main"),
-            ],
+                InlineKeyboardButton("🔙 Back", callback_data="admin_back_main")
+            ]
         ]
         await query.edit_message_text(msg, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard))
         return
@@ -1755,64 +2082,59 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         context.user_data["waiting_for_range"] = None
         keyboard = [
             [
-                InlineKeyboardButton("⚡ VoltxSMS", callback_data="admin_prov_voltxsms"),
-                InlineKeyboardButton("🧪 Toggle Fake SMS 🟠", callback_data="admin_toggle_fake"),
+                InlineKeyboardButton("🦓 ZebraSMS", callback_data="admin_prov_zebrasms"),
+                InlineKeyboardButton("🌐 MK Network", callback_data="admin_prov_mknetwork"),
             ],
             [
+                InlineKeyboardButton("🧪 Toggle Fake SMS 🟠", callback_data="admin_toggle_fake"),
                 InlineKeyboardButton("📢 Broadcast Msg 🔵", callback_data="admin_broadcast"),
-            ],
+            ]
         ]
         fake_status = "🟢 ON" if fake_otp_settings["enabled"] else "🔴 OFF"
         admin_msg = (
             f"🛠 **Admin Configuration Panel** 🛠\n\n"
             f"🧪 **Fake SMS Simulation:** {fake_status} (Interval: {fake_otp_settings['interval']}s)\n\n"
-            f"👇 *Select an option below:*"
+            f"👇 *Select a provider to manage ranges or toggle settings:*"
         )
         await query.edit_message_text(admin_msg, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard))
         return
 
     elif data.startswith("admin_add_"):
-        prov = data.replace("admin_add_", "") or "voltxsms"
+        prov = data.replace("admin_add_", "")
+        prov_label = "MK Network" if prov == "mknetwork" else "ZebraSMS"
         context.user_data["waiting_for_range"] = prov
         context.user_data["waiting_for_broadcast"] = False
         await query.message.reply_text(
-            "✍ **Send configuration for VoltxSMS:**\n\n`Service | Country | Range`\n👉 *Example:* `WhatsApp | Ivory Coast | 22501XXX`",
+            f"✍ **Send configuration for {prov_label}:**\n\n`Service | Country | Range`\n👉 *Example:* `WhatsApp | Ivory Coast | 22501XXX`",
             parse_mode="Markdown",
         )
         await query.answer()
 
     elif data.startswith("admin_del_select_"):
-        prov = data.replace("admin_del_select_", "") or "voltxsms"
+        prov = data.replace("admin_del_select_", "")
         await query.answer()
         managed_ranges = await asyncio.to_thread(db_get_managed_ranges, prov)
         if not managed_ranges:
             await query.edit_message_text("❌ No active ranges found to delete.")
             return
 
-        keyboard = []
-        for idx, r in enumerate(managed_ranges):
-            del_token = f"del_{idx}_{int(time.monotonic() * 1000)}"
-            pending_delete_targets[del_token] = (str(r["service"]), str(r["range"]))
-            keyboard.append([
-                InlineKeyboardButton(
-                    f"❌ Delete {r['flag']} {r['service']} ({r['range']}) 🔴",
-                    callback_data=f"admin_del_{del_token}",
-                )
-            ])
+        keyboard = [
+            [InlineKeyboardButton(f"❌ Delete {r['flag']} {r['service']} ({r['range']}) 🔴", callback_data=f"admin_del_{r['service']}_{r['range']}")]
+            for r in managed_ranges
+        ]
         keyboard.append([InlineKeyboardButton("🔙 Back", callback_data=f"admin_prov_{prov}")])
-        await query.edit_message_text("🗑 **Select range to delete:**", reply_markup=InlineKeyboardMarkup(keyboard))
+        await query.edit_message_text(f"🗑 **Select range to delete:**", reply_markup=InlineKeyboardMarkup(keyboard))
 
     elif data.startswith("admin_del_"):
-        del_token = data.replace("admin_del_", "", 1)
-        target = pending_delete_targets.pop(del_token, None)
-        if target:
-            srv_to_del, range_to_del = target
+        parts = data.replace("admin_del_", "").split("_", 1)
+        if len(parts) == 2:
+            srv_to_del, range_to_del = parts[0], parts[1]
             await asyncio.to_thread(db_delete_specific_range, range_to_del, srv_to_del)
             invalidate_liveaccess_cache()
             await query.answer(f"Deleted {srv_to_del} range {range_to_del}", show_alert=True)
             await query.edit_message_text(f"✅ **Range `{range_to_del}` for service `{srv_to_del}` deleted.**", parse_mode="Markdown")
         else:
-            await query.answer("Delete target expired or invalid.", show_alert=True)
+            await query.answer("Invalid delete target.", show_alert=True)
 
     elif data == "admin_toggle_fake":
         fake_otp_settings["enabled"] = not fake_otp_settings["enabled"]
@@ -1827,36 +2149,47 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         await query.message.reply_text("📢 **Send the message you wish to broadcast:**", parse_mode="Markdown")
 
     elif data.startswith("admin_clear_"):
-        prov = data.replace("admin_clear_", "") or "voltxsms"
+        prov = data.replace("admin_clear_", "")
         await asyncio.to_thread(db_clear_managed_ranges, prov)
         invalidate_liveaccess_cache()
         await query.answer("Ranges cleared!", show_alert=True)
         await query.edit_message_text("🗑 **All configured ranges cleared.**")
 
 
-async def _allocate_single_voltx_number(range_val: str) -> tuple[str, str, str | None] | None:
-    """Requests one number from VoltxSMS POST /getnum using rid (range digits without XXX)."""
-    if not voltxsms_client:
+async def _allocate_single_provider_number(provider: str, range_val: str) -> tuple[str, str, str | None, int | None] | None:
+    """Requests one number from ZebraSMS or MK Network v3 and normalizes the result."""
+    if provider == "mknetwork" and mknetwork_client:
+        res = await mknetwork_client.get_number(range_val=range_val)
+        if isinstance(res, dict) and res.get("meta", {}).get("code") == 200:
+            row = res.get("data")
+            if isinstance(row, list) and row:
+                row = row[0]
+            if isinstance(row, dict):
+                num_val = row.get("number") or (f"+{row['full_number']}" if row.get("full_number") else None)
+                req_id = row.get("request_id")
+                country_val = row.get("country")
+                if num_val:
+                    alloc_key = f"mk_{req_id}" if req_id is not None else num_val
+                    return alloc_key, num_val, country_val, int(req_id) if req_id is not None else None
         return None
-    res = await voltxsms_client.get_number(range_val=range_val)
-    if voltxsms_client._is_ok(res):
-        row = _extract_data_dict(res)
-        if isinstance(row, dict):
-            num_val = (
-                row.get("full_number")
-                or (f"+{row['no_plus_number']}" if row.get("no_plus_number") else None)
-                or row.get("number")
-            )
-            country_val = row.get("country")
-            if num_val:
-                num_str = str(num_val).strip()
-                if not num_str.startswith("+"):
-                    num_str = f"+{num_str}"
-                return num_str, num_str, country_val
+
+    if zebrasms_client:
+        res = await zebrasms_client.get_number(range_val=range_val)
+        if isinstance(res, dict) and res.get("meta", {}).get("code") == 0:
+            rows = res.get("data", {}).get("rows", []) or []
+            if rows:
+                row = rows[0]
+                num_val = row.get("number")
+                country_val = row.get("country")
+                if num_val:
+                    return num_val, num_val, country_val, None
     return None
 
 
 async def user_provision_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await enforce_force_join(update, context):
+        return
+
     query = update.callback_query
     data = query.data
     chat_id = query.message.chat_id
@@ -1875,7 +2208,7 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
         country_buttons = [
             InlineKeyboardButton(
                 f"{r['flag']} {r['country']} ({r['range']})",
-                callback_data=f"prov_{r.get('provider', 'voltxsms')}_{r['range']}"
+                callback_data=f"prov_{r.get('provider', 'zebrasms')}_{r['range']}"
             )
             for r in matching_ranges
         ]
@@ -1909,8 +2242,8 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
         clean_data = data.replace("change_", "", 1) if is_change else data.replace("prov_", "", 1)
 
         parts = clean_data.split("_", 1)
-        chosen_provider = parts[0] if len(parts) == 2 else "voltxsms"
-        selected_range = parts[1] if len(parts) == 2 else parts[0]
+        chosen_provider = parts[0]
+        selected_range = parts[1]
 
         if is_change:
             try:
@@ -1920,8 +2253,8 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
 
         all_ranges = await get_live_and_managed_ranges()
         matched_item = next(
-            (r for r in all_ranges if r["range"] == selected_range),
-            {},
+            (r for r in all_ranges if r["range"] == selected_range and r.get("provider", "zebrasms") == chosen_provider),
+            next((r for r in all_ranges if r["range"] == selected_range), {}),
         )
 
         c_name, flag_icon = auto_detect_country_and_flag(matched_item.get("country", ""), selected_range)
@@ -1935,16 +2268,16 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
         allocated_results = []
         await asyncio.sleep(0.3)
         raw_allocs = await asyncio.gather(
-            _allocate_single_voltx_number(selected_range),
-            _allocate_single_voltx_number(selected_range),
+            _allocate_single_provider_number(chosen_provider, selected_range),
+            _allocate_single_provider_number(chosen_provider, selected_range),
         )
         seen_nums = set()
         for entry in raw_allocs:
             if entry:
-                _, num_val, row_country = entry
+                alloc_key, num_val, row_country, req_id = entry
                 if num_val and num_val not in seen_nums:
                     seen_nums.add(num_val)
-                    allocated_results.append((num_val, num_val, row_country))
+                    allocated_results.append((alloc_key, num_val, row_country, req_id))
 
         if allocated_results:
             first_entry = allocated_results[0]
@@ -1953,23 +2286,21 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
 
             rand_fname, rand_lname = generate_random_english_name()
             number_copy_buttons = []
-            created_alloc_keys = []
 
-            for idx, (_, allocated_num, row_country) in enumerate(allocated_results):
-                if allocated_num:
-                    unique_alloc_key = f"{allocated_num}#{idx}#{int(time.monotonic() * 1000)}"
-                    created_alloc_keys.append(unique_alloc_key)
+            for alloc_key, allocated_num, row_country, req_id in allocated_results:
+                if alloc_key and allocated_num:
                     num_c_name, num_flag = auto_detect_country_and_flag(
                         row_country if row_country else final_country_name,
                         allocated_num,
                     )
-                    active_allocations[unique_alloc_key] = {
+                    active_allocations[alloc_key] = {
                         "chat_id": chat_id,
                         "country": num_c_name,
                         "flag": num_flag,
                         "number": allocated_num,
                         "provider": chosen_provider,
                         "service": matched_item.get("service", "OTP"),
+                        "request_id": req_id,
                         "first_name": rand_fname,
                     }
                     number_copy_buttons.append(
@@ -1997,7 +2328,7 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
                     context=context,
                     chat_id=chat_id,
                     message_id=allocated_msg.message_id,
-                    alloc_keys=created_alloc_keys,
+                    alloc_key=first_entry[0]
                 )
             )
         else:
@@ -2006,7 +2337,7 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
                 [InlineKeyboardButton("🔙 Back to Services", callback_data="back_to_services")]
             ])
             await loading_msg.edit_text(
-                "❌ **Out of stock or API error hit.** Tap below to try again or choose another service.",
+                f"❌ **Out of stock or API error hit.** Tap below to try again or choose another service.",
                 parse_mode="Markdown",
                 reply_markup=fallback_keyboard
             )
@@ -2028,6 +2359,185 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
         await query.answer(f"OTP Copied: {otp_val}", show_alert=True)
 
 
+# --- Force-Join System Helpers ---
+
+async def _resolve_active_force_join_targets(bot) -> list[dict]:
+    """
+    Builds the active list of required channels and groups:
+    1. Uses FORCE_JOIN_CHATS if configured.
+    2. Otherwise automatically includes CHANNEL_CHAT_ID (with CHANNEL_URL) and all tracked groups
+       that have an invite link or public username.
+    """
+    if FORCE_JOIN_CHATS:
+        return list(FORCE_JOIN_CHATS)
+
+    targets: list[dict] = []
+    seen_cids: set = set()
+
+    if CHANNEL_CHAT_ID:
+        url = CHANNEL_URL if (CHANNEL_URL and CHANNEL_URL != "https://t.me/") else ""
+        title = "Official OTP Channel"
+        if not url:
+            try:
+                chat_obj = await bot.get_chat(CHANNEL_CHAT_ID)
+                title = chat_obj.title or title
+                if getattr(chat_obj, "username", None):
+                    url = f"https://t.me/{chat_obj.username}"
+                elif getattr(chat_obj, "invite_link", None):
+                    url = chat_obj.invite_link
+            except Exception as e:
+                logging.debug(f"Could not resolve CHANNEL_CHAT_ID invite link: {e}")
+        if url:
+            targets.append({"chat_id": CHANNEL_CHAT_ID, "url": url, "title": title})
+            seen_cids.add(CHANNEL_CHAT_ID)
+
+    for gid in await asyncio.to_thread(db_get_all_groups):
+        if not gid or gid in seen_cids:
+            continue
+        try:
+            chat_obj = await bot.get_chat(gid)
+            title = chat_obj.title or "Official Group"
+            url = ""
+            if getattr(chat_obj, "username", None):
+                url = f"https://t.me/{chat_obj.username}"
+            elif getattr(chat_obj, "invite_link", None):
+                url = chat_obj.invite_link
+            else:
+                try:
+                    url = await bot.export_chat_invite_link(gid)
+                except Exception:
+                    url = ""
+            if url:
+                targets.append({"chat_id": gid, "url": url, "title": title})
+                seen_cids.add(gid)
+        except Exception as e:
+            logging.debug(f"Skipping group {gid} in force-join resolution: {e}")
+
+    return targets
+
+
+async def get_missing_force_join_chats(bot, user_id: int) -> list[dict]:
+    """Returns required channels/groups that user_id has not joined yet."""
+    if ADMIN_ID != 0 and user_id == ADMIN_ID:
+        return []
+
+    targets = await _resolve_active_force_join_targets(bot)
+    if not targets:
+        return []
+
+    missing: list[dict] = []
+    for item in targets:
+        chat_id = item["chat_id"]
+        try:
+            member = await bot.get_chat_member(chat_id=chat_id, user_id=user_id)
+            status = getattr(member, "status", "")
+            is_restricted_member = status == "restricted" and bool(getattr(member, "is_member", False))
+            if status not in FORCE_JOIN_ALLOWED_STATUSES and not is_restricted_member:
+                missing.append(item)
+        except (BadRequest, Forbidden) as e:
+            logging.warning(f"[force-join] Membership check failed for chat={chat_id}, user={user_id}: {e}")
+            missing.append(item)
+        except Exception as e:
+            logging.error(f"[force-join] Unexpected error checking chat={chat_id}, user={user_id}: {e}")
+    return missing
+
+
+def build_force_join_keyboard(missing_chats: list[dict]) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(f"📢 Join {item['title']}", url=item["url"])]
+        for item in missing_chats
+    ]
+    rows.append([InlineKeyboardButton("✅ I Have Joined / Verify", callback_data="verify_force_join")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def enforce_force_join(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """
+    Checks force-join requirement for private chats.
+    Returns True if user has joined all required channels & groups, False if blocked.
+    """
+    chat = update.effective_chat
+    user = update.effective_user
+    if not chat or not user or chat.type != "private":
+        return True
+
+    missing = await get_missing_force_join_chats(context.bot, user.id)
+    if not missing:
+        return True
+
+    prompt_text = (
+        "🔒 **Access Locked — Join Required Channels & Groups**\n\n"
+        "You must join all available channels and groups below before using this bot.\n\n"
+        "👇 *Tap each button to join, then tap* **✅ I Have Joined / Verify**:"
+    )
+    kb = build_force_join_keyboard(missing)
+
+    if update.callback_query:
+        await update.callback_query.answer("⚠️ Please join all required channels & groups first!", show_alert=True)
+        try:
+            await update.callback_query.message.edit_text(
+                prompt_text,
+                parse_mode="Markdown",
+                reply_markup=kb,
+            )
+        except Exception:
+            await context.bot.send_message(
+                chat_id=chat.id,
+                text=prompt_text,
+                parse_mode="Markdown",
+                reply_markup=kb,
+            )
+    elif update.message:
+        await update.message.reply_text(
+            prompt_text,
+            parse_mode="Markdown",
+            reply_markup=kb,
+        )
+    return False
+
+
+async def verify_force_join_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user = query.from_user
+    missing = await get_missing_force_join_chats(context.bot, user.id)
+    if missing:
+        await query.answer("❌ You still haven't joined all required channels & groups!", show_alert=True)
+        prompt_text = (
+            "🔒 **Access Locked — Join Required Channels & Groups**\n\n"
+            "You still need to join the remaining channels/groups below:\n\n"
+            "👇 *Join them all, then tap* **✅ I Have Joined / Verify**:"
+        )
+        try:
+            await query.message.edit_text(
+                prompt_text,
+                parse_mode="Markdown",
+                reply_markup=build_force_join_keyboard(missing),
+            )
+        except Exception:
+            pass
+        return
+
+    await query.answer("✅ Verified! Welcome!", show_alert=False)
+    user_name = user.first_name or "User"
+    asyncio.create_task(asyncio.to_thread(db_add_user, user.id))
+    try:
+        await query.message.delete()
+    except Exception:
+        pass
+    welcome_msg = (
+        f"✅ **Verification Successful!**\n\n"
+        f"👋 *ANU PREMIUM OTP BOT*\n\n"
+        f"Welcome, *{user_name}*! 👋\n\n"
+        f"Need help or want to add a working number? Contact support: {SUPPORT_USERNAME}"
+    )
+    await context.bot.send_message(
+        chat_id=query.message.chat_id,
+        text=welcome_msg,
+        parse_mode="Markdown",
+        reply_markup=get_main_keyboard(),
+    )
+
+
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data["waiting_for_range"] = None
     context.user_data["waiting_for_broadcast"] = False
@@ -2035,6 +2545,9 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     user_name = update.effective_user.first_name or "User"
     asyncio.create_task(asyncio.to_thread(db_add_user, user_id))
+
+    if not await enforce_force_join(update, context):
+        return
 
     welcome_msg = (
         f"👋 *ANU PREMIUM OTP BOT*\n\n"
@@ -2058,6 +2571,8 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
         asyncio.create_task(asyncio.to_thread(db_add_group, chat.id))
     else:
         asyncio.create_task(asyncio.to_thread(db_add_user, user_chat_id))
+        if not await enforce_force_join(update, context):
+            return
 
     if context.user_data.get("waiting_for_broadcast"):
         context.user_data["waiting_for_broadcast"] = False
@@ -2145,7 +2660,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
         return
 
     if context.user_data.get("waiting_for_range"):
-        prov = context.user_data.get("waiting_for_range") or "voltxsms"
+        prov = context.user_data.get("waiting_for_range")
 
         if text.count("|") != 2:
             await update.message.reply_text("⚠️ **Format Error!** Use: `Service | Country | Range`", parse_mode="Markdown")
@@ -2193,28 +2708,6 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
         await update.message.reply_text("⚡ Active delivery engines are online and ready.", parse_mode="Markdown")
 
     elif "Live Feed" in text:
-        if not voltxsms_client:
-            await update.message.reply_text("📭 Live feed monitor active (VoltxSMS key not set).", parse_mode="Markdown")
-            return
-        res = await voltxsms_client.get_console()
-        if voltxsms_client._is_ok(res):
-            data_dict = _extract_data_dict(res)
-            hits = (data_dict.get("hits") or [])[:10]
-            if hits:
-                lines = []
-                for h in hits:
-                    if not isinstance(h, dict):
-                        continue
-                    rng = str(h.get("range") or "")
-                    sid = str(h.get("sid") or "OTP")
-                    c_name, flg = auto_detect_country_and_flag("", rng)
-                    lines.append(f"• {flg} *{sid}* (`{rng}`) — {c_name}")
-                if lines:
-                    await update.message.reply_text(
-                        "🌐 *VoltxSMS Live Feed (Last 15m)*\n\n" + "\n".join(lines),
-                        parse_mode="Markdown",
-                    )
-                    return
         await update.message.reply_text("📭 Live feed monitor active.", parse_mode="Markdown")
 
     elif "Referrals" in text:
@@ -2222,7 +2715,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
         await update.message.reply_text(f"🎁 **Referral Link:**\n🔗 `https://t.me/{bot_username}?start={user_chat_id}`", parse_mode="Markdown")
 
     elif "My Profile" in text:
-        user_nums = [info.get("number") for _, info in active_allocations.items() if info["chat_id"] == user_chat_id]
+        user_nums = [info.get("number") for n, info in active_allocations.items() if info["chat_id"] == user_chat_id]
         nums_text = "\n".join([f"• `{num}`" for num in user_nums]) if user_nums else "None"
         await update.message.reply_text(f"👤 **User Profile**\n\n🆔 ID: `{user_chat_id}`\n📱 Active Numbers:\n{nums_text}", parse_mode="Markdown")
 
@@ -2256,7 +2749,8 @@ async def _start_background_workers(application) -> None:
     await asyncio.sleep(1.0)
     await get_cached_bot_username(application.bot)
     application.create_task(dispatch_consumer_loop(application))
-    application.create_task(global_voltxsms_poller(application))
+    application.create_task(global_zebrasms_poller(application))
+    application.create_task(global_mknetwork_poller(application))
     application.create_task(fake_sms_generator_loop(application))
     application.create_task(liveaccess_auto_refresh_loop())
 
@@ -2279,11 +2773,12 @@ if __name__ == "__main__":
     app.add_handler(CommandHandler("admin", cmd_admin))
     app.add_handler(CommandHandler("test_sms", cmd_test_sms))
 
+    app.add_handler(CallbackQueryHandler(verify_force_join_callback, pattern="^verify_force_join$"))
     app.add_handler(CallbackQueryHandler(admin_callback_handler, pattern="^admin_"))
     app.add_handler(CallbackQueryHandler(user_provision_callback_handler, pattern="^(get_srv_|back_to_services|prov_|change_|refresh_2fa_|copy_otp_)"))
 
     app.add_handler(MessageHandler(filters.ChatType.GROUPS & filters.StatusUpdate.ALL, handle_group_chat_tracking))
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, handle_text_messages))
 
-    print("🤖 Bot running with VoltxSMS Public API integration...")
+    print("🤖 Bot running with high-concurrency ZebraSMS + MK Network v3 integration...")
     app.run_polling(drop_pending_updates=True)
