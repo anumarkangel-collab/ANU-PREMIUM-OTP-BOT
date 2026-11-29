@@ -44,7 +44,7 @@ ZEBRASMS_API_KEY = os.getenv("ZEBRASMS_API_KEY", "Q32FDUSCCGF").strip(" '\"")
 ZEBRASMS_BASE_URL = os.getenv("ZEBRASMS_BASE_URL", "https://api.zebrasms.com/api/v1").strip(" '\"")
 
 MKNETWORK_API_KEY = os.getenv("MKNETWORK_API_KEY", "").strip(" '\"")
-MKNETWORK_BASE_URL = os.getenv("MKNETWORK_BASE_URL", "https://mknetworkbd.com/api/v3/public").strip(" '\"")
+MKNETWORK_BASE_URL = os.getenv("MKNETWORK_BASE_URL", "https://mknetworkbd.com/api/v2/public").strip(" '\"")
 
 SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "@anstans").strip(" '\"")
 
@@ -1295,12 +1295,23 @@ async def liveaccess_auto_refresh_loop():
         await asyncio.sleep(LIVEACCESS_REFRESH_INTERVAL_SECONDS)
 
 
+def _sanitize_button_url(raw_url: str | None) -> str | None:
+    u = (raw_url or "").strip()
+    if not u:
+        return None
+    if u.startswith(("https://", "http://", "tg://")):
+        return u
+    if u.startswith("@") and len(u) > 1:
+        return f"https://t.me/{u[1:]}"
+    return None
+
+
 async def build_channel_keyboard(bot, otp_code: str, include_bot_button: bool = True) -> InlineKeyboardMarkup:
     bot_info = await bot.get_me()
     bot_username = (bot_info.username or "").lstrip("@")
 
     first_row = [
-        InlineKeyboardButton(f"📋 Copy OTP: {otp_code}", copy_text=CopyTextButton(text=str(otp_code)))
+        InlineKeyboardButton(f"📋 Copy {otp_code}", copy_text=CopyTextButton(text=str(otp_code)))
     ]
     if include_bot_button and bot_username:
         first_row.append(InlineKeyboardButton("🤖 Bot", url=f"https://t.me/{bot_username}"))
@@ -1407,7 +1418,7 @@ async def _send_native_table_or_fallback(
     Calls Bot API 10.1+ sendRichMessage for a real Telegram table; automatically falls back
     to Markdown if the Bot API server/version or client does not support sendRichMessage yet.
     """
-    use_native = os.getenv("ENABLE_NATIVE_TABLES", "true").strip().lower() not in ("0", "false", "no", "off")
+    use_native = os.getenv("ENABLE_NATIVE_TABLES", "false").strip().lower() in ("1", "true", "yes", "on")
     if use_native and getattr(bot, "token", None):
         api_base = getattr(bot, "base_url", "https://api.telegram.org/bot").rstrip("/")
         if api_base.endswith("/bot"):
@@ -1429,9 +1440,9 @@ async def _send_native_table_or_fallback(
                     if isinstance(data, dict) and data.get("ok"):
                         return True
                 else:
-                    logging.debug(f"sendRichMessage non-200 ({resp.status_code}): {resp.text[:200]}")
+                    logging.warning(f"[rich_message] /sendRichMessage HTTP {resp.status_code} (falling back to Markdown): {resp.text[:200]}")
         except Exception as e:
-            logging.debug(f"sendRichMessage fallback for {chat_id}: {e}")
+            logging.warning(f"[rich_message] /sendRichMessage error for {chat_id} (falling back to Markdown): {e}")
 
     return await _safe_send_broadcast_message(
         bot=bot,
@@ -1691,8 +1702,9 @@ async def forward_otp_to_groups(
 
     bot_username = await get_cached_bot_username(app.bot)
     buttons_row_1 = []
-    if CHANNEL_URL and CHANNEL_URL != "https://t.me/":
-        buttons_row_1.append(InlineKeyboardButton("↗ CHANNEL", url=CHANNEL_URL))
+    safe_fwd_ch_url = _sanitize_button_url(CHANNEL_URL)
+    if safe_fwd_ch_url and safe_fwd_ch_url != "https://t.me/":
+        buttons_row_1.append(InlineKeyboardButton("↗ CHANNEL", url=safe_fwd_ch_url))
     if bot_username:
         buttons_row_1.append(InlineKeyboardButton("↗ NUMBER", url=f"https://t.me/{bot_username}"))
 
@@ -2321,7 +2333,11 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
 
             keyboard_layout = number_copy_buttons + [
                 [InlineKeyboardButton("🔄 Change Number 🟠", callback_data=f"change_{chosen_provider}_{selected_range}")],
-                [InlineKeyboardButton("📢 Open OTP Channel 🔵", url=CHANNEL_URL)],
+                *([
+                        [InlineKeyboardButton("📢 Open OTP Channel 🔵", url=safe_ch_url)]
+                        for safe_ch_url in [_sanitize_button_url(CHANNEL_URL)]
+                        if safe_ch_url
+                    ]),
             ]
             keyboard = InlineKeyboardMarkup(keyboard_layout)
 
@@ -2447,10 +2463,11 @@ async def get_missing_force_join_chats(bot, user_id: int) -> list[dict]:
 
 
 def build_force_join_keyboard(missing_chats: list[dict]) -> InlineKeyboardMarkup:
-    rows = [
-        [InlineKeyboardButton(f"📢 Join {item['title']}", url=item["url"])]
-        for item in missing_chats
-    ]
+    rows = []
+    for item in missing_chats:
+        safe_u = _sanitize_button_url(item.get("url"))
+        if safe_u:
+            rows.append([InlineKeyboardButton(f"📢 Join {item['title']}", url=safe_u)])
     rows.append([InlineKeyboardButton("✅ I Have Joined / Verify", callback_data="verify_force_join")])
     return InlineKeyboardMarkup(rows)
 
@@ -2734,6 +2751,9 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     if isinstance(context.error, Exception) and "Conflict" in str(context.error):
         logging.warning("Telegram getUpdates conflict detected. Ensure only one bot instance is running.")
+        return
+    if isinstance(context.error, BadRequest) and "url" in str(context.error).lower():
+        logging.warning(f"Invalid inline button URL skipped: {context.error}")
         return
     logging.error("Unhandled exception while handling update:", exc_info=context.error)
 
