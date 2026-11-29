@@ -47,6 +47,10 @@ ZEBRASMS_BASE_URL = os.getenv("ZEBRASMS_BASE_URL", "https://api.zebrasms.com/api
 MKNETWORK_API_KEY = os.getenv("MKNETWORK_API_KEY", "").strip(" '\"")
 MKNETWORK_BASE_URL = os.getenv("MKNETWORK_BASE_URL", "https://mknetworkbd.com/api/v2/public").strip(" '\"")
 
+ZENEX_API_KEY = os.getenv("ZENEX_API_KEY", "").strip(" '")
+ZENEX_CORE_BASE_URL = os.getenv("ZENEX_CORE_BASE_URL", "https://api.zenexnetwork.com").strip(" '")
+ZENEX_WEB_BASE_URL = os.getenv("ZENEX_WEB_BASE_URL", "https://www.zenexnetwork.com").strip(" '")
+
 SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "@anstans").strip(" '\"")
 
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip(" '\"")
@@ -149,6 +153,7 @@ _liveaccess_cache = {
     "ranges": [],
     "zebra_live_rows": [],
     "mk_access_items": [],
+    "zenex_active_ranges": [],
     "updated_at": 0.0,
 }
 _liveaccess_lock = asyncio.Lock()
@@ -941,31 +946,198 @@ def mask_phone_number(phone: str) -> str:
     return phone
 
 
+def format_dm_otp_message(phone_number: str, country_name: str = "", flag_icon: str = "") -> str:
+    _, resolved_flag = auto_detect_country_and_flag(country_name, phone_number)
+    flag_to_use = flag_icon if (flag_icon and flag_icon != "🌐") else resolved_flag
+    flag_prefix = f"{flag_to_use} " if (flag_to_use and flag_to_use != "🌐") else ""
+    return f"📱 {flag_prefix}`{phone_number}`"
+
+
 def format_otp_detail_line(sender: str, msg_text: str) -> str:
     """
-    Replaces raw full-message text with a clean status/client label:
-    - Facebook messages with hash 'Laz+nxCarLW' -> 'FB OFFICIAL APK'
-    - Facebook messages with hash 'H29Q+Fsn4Sr' -> 'FB lite apk'
-    - Other Facebook code messages -> 'FB Web Version'
-    - Non-Facebook messages -> clean single-line summary without raw message dump
+    Classifies incoming OTP source/app and formats a clean status/detail line:
+    - Official FB APK ('Laz+nxCarLW') -> '📱 Facebook official = 💬 is your Facebook code Laz+nxCarLW'
+    - Messenger ('jMNXnpjFPrL') -> '📱 Massanger = 💬 is your Facebook code jMNXnpjFPrL'
+    - FB Lite APK ('H29Q+Fsn4Sr') -> '🔹 Fb lite = 💬 is your Facebook code H29Q+Fsn4Sr'
+    - Browser / HBX / Fast Account / Browser Type App ->
+      '🌐 Via browser/HBX/Fast Account/Browser Type App = 💬 is your Facebook confirmation code m.facebook.com / START WITH FB-<Code> is your facebook code'
     """
     raw = (msg_text or "").strip()
     lower_msg = raw.lower()
     lower_sender = (sender or "").strip().lower()
 
-    is_facebook = ("facebook" in lower_msg) or ("fb" in lower_sender) or ("facebook" in lower_sender)
+    is_facebook = (
+        ("facebook" in lower_msg)
+        or ("messenger" in lower_msg)
+        or ("m.facebook.com" in lower_msg)
+        or ("fb-" in lower_msg)
+        or ("fb" in lower_sender)
+        or ("facebook" in lower_sender)
+        or ("messenger" in lower_sender)
+    )
+
     if is_facebook:
         if "laz+nxcarlw" in lower_msg:
-            return "FB OFFICIAL APK"
+            return "📱 Facebook official"
+        if "jmnxnpjfprl" in lower_msg:
+            return "📱 Massanger"
         if "h29q+fsn4sr" in lower_msg:
-            return "FB lite apk"
-        if "code" in lower_msg or "<#>" in lower_msg or is_facebook:
-            return "FB Web Version"
+            return "🔹 Fb lite"
+        if (
+            "m.facebook.com" in lower_msg
+            or "fb-" in lower_msg
+            or "browser" in lower_msg
+            or "hbx" in lower_msg
+            or "fast account" in lower_msg
+            or "confirmation code" in lower_msg
+            or "code" in lower_msg
+            or "<#>" in lower_msg
+        ):
+            return "🌐 Web app"
 
     cleaned = " ".join(raw.split())
     return cleaned if cleaned else "OTP Received"
 
 
+
+def detect_message_language(text: str) -> str:
+    """
+    Detects message language across world scripts (including Amharic/Ethiopic)
+    and Latin-script languages/OTP phrases.
+    """
+    s = (text or "").strip()
+    if not s:
+        return "Unknown"
+
+    script_counts = {
+        "Amharic": len(re.findall(r"[\u1200-\u137F]", s)),
+        "Arabic": len(re.findall(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]", s)),
+        "Cyrillic": len(re.findall(r"[\u0400-\u04FF]", s)),
+        "Devanagari": len(re.findall(r"[\u0900-\u097F]", s)),
+        "Bengali": len(re.findall(r"[\u0980-\u09FF]", s)),
+        "Tamil": len(re.findall(r"[\u0B80-\u0BFF]", s)),
+        "Telugu": len(re.findall(r"[\u0C00-\u0C7F]", s)),
+        "Kannada": len(re.findall(r"[\u0C80-\u0CFF]", s)),
+        "Malayalam": len(re.findall(r"[\u0D00-\u0D7F]", s)),
+        "Gujarati": len(re.findall(r"[\u0A80-\u0AFF]", s)),
+        "Punjabi": len(re.findall(r"[\u0A00-\u0A7F]", s)),
+        "Odia": len(re.findall(r"[\u0B00-\u0B7F]", s)),
+        "Sinhala": len(re.findall(r"[\u0D80-\u0DFF]", s)),
+        "Thai": len(re.findall(r"[\u0E00-\u0E7F]", s)),
+        "Lao": len(re.findall(r"[\u0E80-\u0EFF]", s)),
+        "Khmer": len(re.findall(r"[\u1780-\u17FF\u19E0-\u19FF]", s)),
+        "Myanmar": len(re.findall(r"[\u1000-\u109F]", s)),
+        "Tibetan": len(re.findall(r"[\u0F00-\u0FFF]", s)),
+        "Georgian": len(re.findall(r"[\u10A0-\u10FF\u2D00-\u2D2F]", s)),
+        "Armenian": len(re.findall(r"[\u0530-\u058F]", s)),
+        "Hebrew": len(re.findall(r"[\u0590-\u05FF]", s)),
+        "Greek": len(re.findall(r"[\u0370-\u03FF]", s)),
+        "Hangul": len(re.findall(r"[\uAC00-\uD7AF\u1100-\u11FF]", s)),
+        "Hiragana/Katakana": len(re.findall(r"[\u3040-\u30FF]", s)),
+        "CJK": len(re.findall(r"[\u4E00-\u9FFF]", s)),
+        "Cherokee": len(re.findall(r"[\u13A0-\u13FF\uAB70-\uABBF]", s)),
+        "Canadian Aboriginal": len(re.findall(r"[\u1400-\u167F]", s)),
+        "Mongolian": len(re.findall(r"[\u1800-\u18AF]", s)),
+        "N'Ko": len(re.findall(r"[\u07C0-\u07FF]", s)),
+        "Tifinagh": len(re.findall(r"[\u2D30-\u2D7F]", s)),
+        "Vai": len(re.findall(r"[\uA500-\uA63F]", s)),
+    }
+
+    top_script, top_cnt = max(script_counts.items(), key=lambda kv: kv[1])
+    if top_cnt >= 1:
+        # Distinguish specific languages inside shared scripts when clear markers exist
+        if top_script == "Amharic":
+            if re.search(r"[\u1270-\u1277\u12E8-\u12EF\u1360-\u1368]", s) and re.search(r"\b(ትግርኛ|ኮድ|መልእክት)\b", s):
+                return "Tigrinya"
+            return "Amharic"
+
+        if top_script == "Arabic":
+            if re.search(r"[\u0679\u0688\u0691\u0698\u06A9\u06AF\u06BA\u06BE\u06C1\u06CC\u06D2]", s):
+                return "Urdu"
+            if re.search(r"[\u067E\u0686\u0698\u06AF\u06A9\u06CC]", s) and not re.search(r"[\u0643\u064A\u0629]", s):
+                return "Persian"
+            return "Arabic"
+
+        if top_script == "Cyrillic":
+            if re.search(r"[іїєґІЇЄҐ]", s):
+                return "Ukrainian"
+            if re.search(r"[ўЎ]", s):
+                return "Belarusian"
+            if re.search(r"[ђћЂЋ]", s):
+                return "Serbian"
+            if re.search(r"[ќѓЌЃ]", s):
+                return "Macedonian"
+            if re.search(r"[ъЪ]", s) and re.search(r"\b(код|акаунт|потвърждение|вашият|е)\b", s.lower()):
+                return "Bulgarian"
+            return "Russian"
+
+        script_map = {
+            "Devanagari": "Hindi",
+            "Bengali": "Bengali",
+            "Tamil": "Tamil",
+            "Telugu": "Telugu",
+            "Kannada": "Kannada",
+            "Malayalam": "Malayalam",
+            "Gujarati": "Gujarati",
+            "Punjabi": "Punjabi",
+            "Odia": "Odia",
+            "Sinhala": "Sinhala",
+            "Thai": "Thai",
+            "Lao": "Lao",
+            "Khmer": "Khmer",
+            "Myanmar": "Burmese",
+            "Tibetan": "Tibetan",
+            "Georgian": "Georgian",
+            "Armenian": "Armenian",
+            "Hebrew": "Hebrew",
+            "Greek": "Greek",
+            "Hangul": "Korean",
+            "Hiragana/Katakana": "Japanese",
+            "CJK": "Chinese",
+            "Cherokee": "Cherokee",
+            "Mongolian": "Mongolian",
+            "N'Ko": "N'Ko",
+            "Tifinagh": "Tamazight",
+            "Vai": "Vai",
+        }
+        return script_map.get(top_script, top_script)
+
+    cleaned = re.sub(r"<#>", " ", s)
+    cleaned = re.sub(r"https?://\S+|www\.\S+|\b[a-z0-9.-]+\.[a-z]{2,}\b", " ", cleaned.lower())
+    cleaned = re.sub(r"\b\d{3,8}\b", " ", cleaned)
+    tokens = set(re.findall(r"[a-zà-öø-ÿ]+", cleaned))
+
+    lang_keywords = {
+        "French": {"votre", "code", "confirmation", "facebook", "whatsapp", "verification", "compte", "est", "de", "connexion", "securite", "mot", "passe", "utilisez"},
+        "Spanish": {"tu", "codigo", "de", "confirmacion", "verificacion", "facebook", "whatsapp", "cuenta", "seguridad", "acceso", "es", "para"},
+        "Portuguese": {"seu", "codigo", "de", "confirmacao", "verificacao", "facebook", "whatsapp", "conta", "seguranca", "acesso", "e", "para"},
+        "Indonesian": {"kode", "verifikasi", "konfirmasi", "akun", "anda", "keamanan", "masuk", "adalah"},
+        "Malay": {"kod", "pengesahan", "verifikasi", "akaun", "anda", "keselamatan", "log"},
+        "Vietnamese": {"ma", "xac", "minh", "xac", "thuc", "tai", "khoan", "cua", "ban", "la"},
+        "Turkish": {"dogrulama", "kodu", "hesap", "guvenlik", "icin", "onay", "sifreniz"},
+        "Swahili": {"msimbo", "uthibitisho", "akaunti", "yako", "ni", "wa"},
+        "German": {"dein", "bestatigungscode", "code", "konto", "sicherheit", "fur", "ist"},
+        "Italian": {"il", "tuo", "codice", "di", "conferma", "verifica", "account", "sicurezza"},
+        "Dutch": {"jouw", "je", "code", "bevestigingscode", "verificatiecode", "account", "voor", "is", "veiligheid"},
+        "Polish": {"twoj", "kod", "potwierdzenia", "weryfikacyjny", "konto", "bezpieczenstwo", "logowania"},
+        "Romanian": {"codul", "tau", "de", "confirmare", "verificare", "cont", "securitate", "este"},
+        "Tagalog": {"ang", "iyong", "code", "beripikasyon", "kumpirmasyon", "account", "para", "sa"},
+        "Hausa": {"lambar", "tabbatarwa", "asusun", "ka", "na", "tsaro"},
+        "Yoruba": {"koodu", "ifidii", "akanti", "re", "fun", "aabo"},
+        "Igbo": {"koodu", "nkwenye", "akaunti", "gi", "maka", "nchedo"},
+        "Zulu": {"ikhodi", "yokuqinisekisa", "i-akhawunti", "yakho", "eyokuvikela"},
+        "English": {"your", "is", "code", "confirmation", "verification", "login", "account", "security", "otp", "pin"},
+    }
+
+    best_lang = "English"
+    best_score = 0
+    for lang, kw_set in lang_keywords.items():
+        score = len(tokens & kw_set)
+        if score > best_score:
+            best_score = score
+            best_lang = lang
+
+    return best_lang
 def extract_code(message_text: str) -> str:
     match = re.search(r"\b\d{4,8}\b", message_text or "")
     return match.group(0) if match else "No code found"
@@ -1099,8 +1271,85 @@ class MKNetworkClient:
             return {"meta": {"code": -500, "status": "error", "error": str(e)}}
 
 
+class ZenexClient:
+    def __init__(self, api_key: str):
+        self.core_base_url = ZENEX_CORE_BASE_URL.rstrip("/")
+        self.web_base_url = ZENEX_WEB_BASE_URL.rstrip("/")
+        self.headers = {
+            "mapikey": api_key,
+            "Content-Type": "application/json",
+        }
+        self.client = httpx.AsyncClient(
+            follow_redirects=True,
+            timeout=6.0,
+            limits=httpx.Limits(max_keepalive_connections=50, max_connections=200),
+        )
+
+    async def get_active_ranges(self) -> dict:
+        try:
+            response = await self.client.get(
+                f"{self.core_base_url}/v1/active-ranges",
+                headers=self.headers,
+            )
+            if response.status_code != 200:
+                logging.warning(f"[zenex active-ranges] HTTP {response.status_code}: {response.text[:200]}")
+                return {"success": False, "meta": {"code": response.status_code}}
+            return response.json()
+        except Exception as e:
+            logging.error(f"[zenex active-ranges] Request error: {e}")
+            return {"success": False, "meta": {"code": -500, "error": str(e)}}
+
+    async def get_number(self, range_val: str, is_national: bool = False, remove_plus: bool = False) -> dict:
+        try:
+            payload = {
+                "range": range_val,
+                "is_national": is_national,
+                "remove_plus": remove_plus,
+            }
+            response = await self.client.post(
+                f"{self.core_base_url}/v1/getnum",
+                headers=self.headers,
+                json=payload,
+            )
+            print(f"Zenex getnum Response [{response.status_code}]: {response.text}")
+            if response.status_code != 200:
+                return {"meta": {"code": response.status_code, "status": "error"}}
+            return response.json()
+        except Exception as e:
+            print(f"Zenex getnum Exception: {e}")
+            return {"meta": {"code": -500, "status": "error", "error": str(e)}}
+
+    async def get_numsuccess_info(self) -> dict:
+        try:
+            response = await self.client.get(
+                f"{self.core_base_url}/v1/numsuccess/info",
+                headers=self.headers,
+            )
+            if response.status_code != 200:
+                logging.warning(f"[zenex numsuccess/info] HTTP {response.status_code}: {response.text[:200]}")
+                return {"meta": {"code": response.status_code, "status": "error"}}
+            return response.json()
+        except Exception as e:
+            logging.error(f"[zenex numsuccess/info] Request error: {e}")
+            return {"meta": {"code": -500, "status": "error", "error": str(e)}}
+
+    async def get_global_broadcast(self) -> dict:
+        try:
+            response = await self.client.get(
+                f"{self.web_base_url}/api/v1/global-broadcast",
+                headers=self.headers,
+            )
+            if response.status_code != 200:
+                return {"success": False}
+            return response.json()
+        except Exception as e:
+            logging.debug(f"[zenex global-broadcast] Request error: {e}")
+            return {"success": False}
+
+
 zebrasms_client = ZebraSMSClient(ZEBRASMS_API_KEY) if ZEBRASMS_API_KEY else None
 mknetwork_client = MKNetworkClient(MKNETWORK_API_KEY) if MKNETWORK_API_KEY else None
+zenex_client = ZenexClient(ZENEX_API_KEY) if ZENEX_API_KEY else None
 
 
 async def _build_live_and_managed_ranges() -> list:
@@ -1251,9 +1500,47 @@ async def _build_live_and_managed_ranges() -> list:
                 ):
                     live_added += 1
 
+    # 4. Fetch live active ranges from Zenex Core API v4.0 (/v1/active-ranges)
+    zenex_items = list(_liveaccess_cache.get("zenex_active_ranges") or [])
+    if zenex_client:
+        zx_res = await zenex_client.get_active_ranges()
+        if isinstance(zx_res, dict) and (zx_res.get("success") is True or zx_res.get("meta", {}).get("code") == 200):
+            zx_data = zx_res.get("data", {})
+            if isinstance(zx_data, dict):
+                fetched_zx = zx_data.get("active_ranges") or zx_data.get("ranges") or zx_data.get("rows") or []
+            elif isinstance(zx_data, list):
+                fetched_zx = zx_data
+            else:
+                fetched_zx = []
+            if fetched_zx:
+                zenex_items = fetched_zx
+                _liveaccess_cache["zenex_active_ranges"] = fetched_zx
+            elif zenex_items:
+                logging.warning("[zenex active-ranges] Empty ranges returned; preserving previous Zenex live ranges.")
+        elif zenex_items:
+            logging.warning("[zenex active-ranges] API error/rate-limit; preserving previous Zenex live ranges.")
+
+    for item in zenex_items:
+        if not isinstance(item, dict):
+            continue
+        srv = (item.get("service") or item.get("sender") or "").strip()
+        rng = str(item.get("range") or item.get("prefix") or "").strip()
+        country = (item.get("country") or "").strip()
+        if srv and rng and is_allowed_social_sender(srv):
+            if add_range_entry(
+                srv=srv,
+                rng=rng,
+                country=country,
+                flag="",
+                provider="zenex",
+                from_db=False,
+                enforce_cap=True,
+            ):
+                live_added += 1
+
     logging.info(
         f"[ranges] zebra_rows={len(zebra_live_rows)}, mk_items={len(mk_items)}, "
-        f"db_rows={len(managed_rows)}, live_added={live_added}"
+        f"zenex_items={len(zenex_items)}, db_rows={len(managed_rows)}, live_added={live_added}"
     )
 
     combined = []
@@ -1321,14 +1608,14 @@ async def build_channel_keyboard(bot, otp_code: str, include_bot_button: bool = 
     bot_username = (bot_info.username or "").lstrip("@")
 
     first_row = [
-        InlineKeyboardButton(f"📋 Copy {otp_code}", copy_text=CopyTextButton(text=str(otp_code)))
+        InlineKeyboardButton(f"📋 Copy {otp_code}", copy_text=CopyTextButton(text=str(otp_code)), style=random_btn_style())
     ]
     if include_bot_button and bot_username:
-        first_row.append(InlineKeyboardButton("🤖 Bot", url=f"https://t.me/{bot_username}"))
+        first_row.append(InlineKeyboardButton("🤖 Bot", url=f"https://t.me/{bot_username}", style=random_btn_style()))
 
     return InlineKeyboardMarkup([
         first_row,
-        [InlineKeyboardButton("👨‍💻 Developer", url="https://t.me/anstans")],
+        [InlineKeyboardButton("👨💻 Developer", url="https://t.me/anstans", style=random_btn_style())],
     ])
 
 
@@ -1347,6 +1634,7 @@ def _format_html_table_fallback(
     header_title: str,
     rows_spec: list[tuple[str, str, str]],
     detail_line: str,
+    language_line: str = "",
 ) -> str:
     """
     Renders a clean, escape-safe HTML message with a monospace table block
@@ -1372,6 +1660,8 @@ def _format_html_table_fallback(
     parts.append(table_html)
     if safe_detail:
         parts.append(f"✅ <code>{safe_detail}</code>")
+    if language_line:
+        parts.append(f"🌐 <b>Language:</b> <code>{html.escape(language_line)}</code>")
     return chr(10).join(parts)
 
 
@@ -1381,6 +1671,7 @@ def _build_send_rich_message_payload(
     rows_spec: list[tuple[str, str, str]],
     detail_line: str,
     reply_markup: InlineKeyboardMarkup | None = None,
+    language_line: str = "",
 ) -> dict:
     """
     Builds a Telegram Bot API 10.1+ sendRichMessage payload using Markdown table syntax
@@ -1417,6 +1708,8 @@ def _build_send_rich_message_payload(
     if detail_line:
         md_lines.append("")
         md_lines.append(f"✅ `{md_cell(detail_line)}`")
+    if language_line:
+        md_lines.append(f"🌐 **Language:** `{md_cell(language_line)}`")
 
     markdown_body = chr(10).join(md_lines)
     entities = []
@@ -1460,6 +1753,7 @@ async def _send_native_table_or_fallback(
     detail_line: str,
     fallback_text: str,
     reply_markup=None,
+    language_line: str = "",
 ) -> bool:
     """
     Attempts Bot API 10.1+ sendRichMessage for native Telegram table rendering;
@@ -1469,6 +1763,7 @@ async def _send_native_table_or_fallback(
         header_title=header_title,
         rows_spec=rows_spec,
         detail_line=detail_line,
+        language_line=language_line,
     )
     use_native = os.getenv("ENABLE_NATIVE_TABLES", "false").strip().lower() in ("1", "true", "yes", "on")
     if use_native and getattr(bot, "token", None):
@@ -1485,6 +1780,7 @@ async def _send_native_table_or_fallback(
             rows_spec=rows_spec,
             detail_line=detail_line,
             reply_markup=reply_markup,
+            language_line=language_line,
         )
         try:
             async with httpx.AsyncClient(timeout=6.0) as client:
@@ -1603,8 +1899,7 @@ async def maybe_broadcast_db_range_country_alert(
         [
             InlineKeyboardButton(
                 f"📱 Get Number ({db_range_val})",
-                callback_data=f"prov_{db_provider}_{db_range_val}",
-            )
+                callback_data=f"prov_{db_provider}_{db_range_val}", style=random_btn_style())
         ]
     ])
 
@@ -1654,9 +1949,9 @@ async def cmd_test_sms(update: Update, context: ContextTypes.DEFAULT_TYPE):
     code = extract_code(dummy_message)
     masked_num = mask_phone_number(dummy_number)
 
-    dm_text = f"📱 `{dummy_number}`"
+    dm_text = format_dm_otp_message(dummy_number, country_name, flag_icon)
     copy_keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton(f"{code}", copy_text=CopyTextButton(text=str(code)))]
+        [InlineKeyboardButton(f"{code}", copy_text=CopyTextButton(text=str(code)), style=random_btn_style())]
     ])
     await update.message.reply_text(dm_text, parse_mode="Markdown", reply_markup=copy_keyboard)
 
@@ -1672,10 +1967,12 @@ async def cmd_test_sms(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"❤ {'CODE':<{col1_w}} | {code_label}",
         ])
         channel_detail_line = format_otp_detail_line(sender_label, dummy_message)
+        detected_lang = detect_message_language(dummy_message)
         channel_text = (
             f"📢 *{sender_label} • OTP • RCV*\n"
             f"```text\n{channel_table_block}\n```\n"
-            f"✅ `{channel_detail_line}`"
+            f"✅ `{channel_detail_line}`\n"
+            f"🌐 *Language:* `{detected_lang}`"
         )
         channel_keyboard = await build_channel_keyboard(context.bot, code, include_bot_button=True)
         try:
@@ -1692,6 +1989,7 @@ async def cmd_test_sms(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 detail_line=channel_detail_line,
                 fallback_text=channel_text,
                 reply_markup=channel_keyboard,
+                language_line=detected_lang,
             )
             if not sent_ok:
                 raise RuntimeError("Telegram rejected channel message")
@@ -1749,26 +2047,28 @@ async def forward_otp_to_groups(
     table_block = "\n".join(table_lines)
 
     detail_line = format_otp_detail_line(sender_label, sms_body)
+    detected_lang = detect_message_language(sms_body)
 
     group_text = (
         f"⚡ *{sender_label} • OTP • RCV* ⚡\n"
         f"```text\n{table_block}\n```\n"
-        f"✅ `{detail_line}`"
+        f"✅ `{detail_line}`\n"
+        f"🌐 *Language:* `{detected_lang}`"
     )
 
     bot_username = await get_cached_bot_username(app.bot)
     buttons_row_1 = []
     safe_fwd_ch_url = _sanitize_button_url(CHANNEL_URL)
     if safe_fwd_ch_url and safe_fwd_ch_url != "https://t.me/":
-        buttons_row_1.append(InlineKeyboardButton("↗ CHANNEL", url=safe_fwd_ch_url))
+        buttons_row_1.append(InlineKeyboardButton("↗ CHANNEL", url=safe_fwd_ch_url, style=random_btn_style()))
     if bot_username:
-        buttons_row_1.append(InlineKeyboardButton("↗ NUMBER", url=f"https://t.me/{bot_username}"))
+        buttons_row_1.append(InlineKeyboardButton("↗ NUMBER", url=f"https://t.me/{bot_username}", style=random_btn_style()))
 
     keyboard_rows = []
     if buttons_row_1:
         keyboard_rows.append(buttons_row_1)
     keyboard_rows.append([
-        InlineKeyboardButton(f"📋 Copy OTP: {code_label}", copy_text=CopyTextButton(text=code_label))
+        InlineKeyboardButton(f"📋 Copy OTP: {code_label}", copy_text=CopyTextButton(text=code_label), style=random_btn_style())
     ])
     group_keyboard = InlineKeyboardMarkup(keyboard_rows)
 
@@ -1786,6 +2086,7 @@ async def forward_otp_to_groups(
             detail_line=detail_line,
             fallback_text=group_text,
             reply_markup=group_keyboard,
+            language_line=detected_lang,
         )
         await asyncio.sleep(0.04)
 
@@ -1811,10 +2112,10 @@ async def dispatch_consumer_loop(app):
             flag_icon = allocation_info["flag"]
             user_fname = allocation_info.get("first_name", "User")
 
-            dm_text = f"📱 `{target_number}`"
+            dm_text = format_dm_otp_message(target_number, country_name, flag_icon)
 
             dm_keyboard = InlineKeyboardMarkup([
-                [InlineKeyboardButton(f"{otp_code}", copy_text=CopyTextButton(text=str(otp_code)))]
+                [InlineKeyboardButton(f"{otp_code}", copy_text=CopyTextButton(text=str(otp_code)), style=random_btn_style())]
             ])
 
             try:
@@ -1837,10 +2138,12 @@ async def dispatch_consumer_loop(app):
                     f"❤ {'CODE':<{col1_w}} | {code_label}",
                 ])
                 channel_detail_line = format_otp_detail_line(sender_label, sms_body)
+                detected_lang = detect_message_language(sms_body)
                 channel_text = (
                     f"📢 *{sender_label} • OTP • RCV*\n"
                     f"```text\n{channel_table_block}\n```\n"
-                    f"✅ `{channel_detail_line}`"
+                    f"✅ `{channel_detail_line}`\n"
+                    f"🌐 *Language:* `{detected_lang}`"
                 )
                 channel_keyboard = await build_channel_keyboard(app.bot, otp_code, include_bot_button=True)
                 try:
@@ -1857,6 +2160,7 @@ async def dispatch_consumer_loop(app):
                         detail_line=channel_detail_line,
                         fallback_text=channel_text,
                         reply_markup=channel_keyboard,
+                        language_line=detected_lang,
                     )
                 except Exception as err:
                     logging.error(f"Failed to post to channel: {err}")
@@ -1986,6 +2290,56 @@ async def global_mknetwork_poller(app):
         await asyncio.sleep(3.5)
 
 
+async def global_zenex_poller(app):
+    """Polls Zenex Core API v4.0 /v1/numsuccess/info and dispatches OTP payloads to active Zenex allocations."""
+    while True:
+        try:
+            if zenex_client and active_allocations:
+                zenex_entries = [
+                    (alloc_key, info)
+                    for alloc_key, info in list(active_allocations.items())
+                    if info.get("provider") == "zenex"
+                ]
+                if zenex_entries:
+                    res = await zenex_client.get_numsuccess_info()
+                    if isinstance(res, dict) and (res.get("meta", {}).get("code") == 200 or res.get("success") is True):
+                        otp_rows = (res.get("data") or {}).get("otps") or []
+                        for otp_item in otp_rows:
+                            if not isinstance(otp_item, dict):
+                                continue
+                            raw_num = str(otp_item.get("number") or "")
+                            num_digits = re.sub(r"\D", "", raw_num)
+                            if not num_digits:
+                                continue
+                            msg_text = str(otp_item.get("otp") or "")
+                            otp_code = extract_code(msg_text)
+                            nid = str(otp_item.get("nid") or "")
+                            dedupe_key = nid if nid else f"zenex_{num_digits}_{otp_code}_{msg_text}"
+
+                            if dedupe_key in seen_mk_sms_ids:
+                                continue
+
+                            matched_any = False
+                            for alloc_key, info in list(active_allocations.items()):
+                                if info.get("provider") != "zenex":
+                                    continue
+                                alloc_digits = re.sub(r"\D", "", str(info.get("number") or ""))
+                                if alloc_digits and alloc_digits == num_digits:
+                                    matched_any = True
+                                    sender_val = str(info.get("service") or otp_item.get("operator") or "ZENEX")
+                                    target_num = info.get("number") or f"+{num_digits}"
+                                    await dispatch_otp(app, info, target_num, otp_code, sender_val, msg_text)
+
+                            if matched_any:
+                                if len(seen_mk_sms_ids) > MAX_SEEN_SIZE:
+                                    seen_mk_sms_ids.clear()
+                                seen_mk_sms_ids.add(dedupe_key)
+        except Exception as e:
+            logging.error(f"Error in Zenex global poller: {e}")
+
+        await asyncio.sleep(3.5)
+
+
 async def fake_sms_generator_loop(app):
     while True:
         try:
@@ -2015,10 +2369,12 @@ async def fake_sms_generator_loop(app):
                         f"❤ {'CODE':<{col1_w}} | {code_label}",
                     ])
                     fake_detail_line = format_otp_detail_line(sender_label, msg_text)
+                    detected_lang = detect_message_language(msg_text)
                     channel_text = (
                         f"📢 *{sender_label} • OTP • RCV*\n"
                         f"```text\n{fake_table_block}\n```\n"
-                        f"✅ `{fake_detail_line}`"
+                        f"✅ `{fake_detail_line}`\n"
+                        f"🌐 *Language:* `{detected_lang}`"
                     )
                     channel_keyboard = await build_channel_keyboard(app.bot, otp, include_bot_button=True)
                     try:
@@ -2035,6 +2391,7 @@ async def fake_sms_generator_loop(app):
                             detail_line=fake_detail_line,
                             fallback_text=channel_text,
                             reply_markup=channel_keyboard,
+                            language_line=detected_lang,
                         )
                     except Exception as err:
                         logging.error(f"Failed to post simulated SMS: {err}")
@@ -2045,9 +2402,9 @@ async def fake_sms_generator_loop(app):
                     for alloc_item in active_allocations.values():
                         if alloc_item.get("chat_id") and alloc_item["chat_id"] not in fake_dm_targets:
                             fake_dm_targets.append(alloc_item["chat_id"])
-                    fake_dm_text = f"📱 `{simulated_num}`"
+                    fake_dm_text = format_dm_otp_message(simulated_num, country_name, flag_icon)
                     fake_dm_keyboard = InlineKeyboardMarkup([
-                        [InlineKeyboardButton(f"{code_label}", copy_text=CopyTextButton(text=str(code_label)))]
+                        [InlineKeyboardButton(f"{code_label}", copy_text=CopyTextButton(text=str(code_label)), style=random_btn_style())]
                     ])
                     for dm_uid in fake_dm_targets:
                         try:
@@ -2075,15 +2432,29 @@ async def fake_sms_generator_loop(app):
             logging.error(f"Error in fake SMS loop: {e}")
 
 
+BUTTON_STYLES = ("success", "primary", "danger")
+
+
+def random_btn_style() -> str:
+    return random.choice(BUTTON_STYLES)
+
+
 def get_main_keyboard():
     keyboard = [
-        [KeyboardButton("📱 Get Number 🟢"), KeyboardButton("⚡ Active Engine ⚡")],
-        [KeyboardButton("🌐 Live Feed 🔵"), KeyboardButton("🎁 Referrals 🟡")],
-        [KeyboardButton("🔐 2FA Online 🟣"), KeyboardButton("🎧 Support Hub 🔴")],
+        [
+            KeyboardButton("📱 Get Number 🟢"),
+            KeyboardButton("⚡ Active Engine ⚡"),
+        ],
+        [
+            KeyboardButton("🌐 Live Feed 🔵"),
+            KeyboardButton("🎁 Referrals 🟡"),
+        ],
+        [
+            KeyboardButton("🔐 2FA Online 🟣"),
+            KeyboardButton("🎧 Support Hub 🔴"),
+        ],
     ]
     return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
-
-
 async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
     (context.user_data if isinstance(context.user_data, dict) else {})["waiting_for_range"] = None
     (context.user_data if isinstance(context.user_data, dict) else {})["waiting_for_broadcast"] = False
@@ -2094,12 +2465,13 @@ async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     keyboard = [
         [
-            InlineKeyboardButton("🦓 ZebraSMS", callback_data="admin_prov_zebrasms"),
-            InlineKeyboardButton("🌐 MK Network", callback_data="admin_prov_mknetwork"),
+            InlineKeyboardButton("🦓 ZebraSMS", callback_data="admin_prov_zebrasms", style=random_btn_style()),
+            InlineKeyboardButton("🌐 MK Network", callback_data="admin_prov_mknetwork", style=random_btn_style()),
+            InlineKeyboardButton("⚡ Zenex", callback_data="admin_prov_zenex", style=random_btn_style()),
         ],
         [
-            InlineKeyboardButton("🧪 Toggle Fake SMS 🟠", callback_data="admin_toggle_fake"),
-            InlineKeyboardButton("📢 Broadcast Msg 🔵", callback_data="admin_broadcast"),
+            InlineKeyboardButton("🧪 Toggle Fake SMS 🟠", callback_data="admin_toggle_fake", style=random_btn_style()),
+            InlineKeyboardButton("📢 Broadcast Msg 🔵", callback_data="admin_broadcast", style=random_btn_style()),
         ]
     ]
 
@@ -2123,7 +2495,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
 
     if data.startswith("admin_prov_"):
         prov = data.replace("admin_prov_", "")
-        prov_label = "MK Network" if prov == "mknetwork" else "ZebraSMS"
+        prov_label = "Zenex" if prov == "zenex" else ("MK Network" if prov == "mknetwork" else "ZebraSMS")
         (context.user_data if isinstance(context.user_data, dict) else {})["admin_provider"] = prov
         managed_ranges = await asyncio.to_thread(db_get_managed_ranges, prov)
 
@@ -2138,12 +2510,12 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         )
         keyboard = [
             [
-                InlineKeyboardButton("➕ Add Range 🟢", callback_data=f"admin_add_{prov}"),
-                InlineKeyboardButton("🗑 Delete Range 🔴", callback_data=f"admin_del_select_{prov}"),
+                InlineKeyboardButton("➕ Add Range 🟢", callback_data=f"admin_add_{prov}", style=random_btn_style()),
+                InlineKeyboardButton("🗑 Delete Range 🔴", callback_data=f"admin_del_select_{prov}", style=random_btn_style()),
             ],
             [
-                InlineKeyboardButton("⚠️ Clear All 🟠", callback_data=f"admin_clear_{prov}"),
-                InlineKeyboardButton("🔙 Back", callback_data="admin_back_main")
+                InlineKeyboardButton("⚠️ Clear All 🟠", callback_data=f"admin_clear_{prov}", style=random_btn_style()),
+                InlineKeyboardButton("🔙 Back", callback_data="admin_back_main", style=random_btn_style())
             ]
         ]
         await query.edit_message_text(msg, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard))
@@ -2154,12 +2526,13 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
         (context.user_data if isinstance(context.user_data, dict) else {})["waiting_for_range"] = None
         keyboard = [
             [
-                InlineKeyboardButton("🦓 ZebraSMS", callback_data="admin_prov_zebrasms"),
-                InlineKeyboardButton("🌐 MK Network", callback_data="admin_prov_mknetwork"),
+                InlineKeyboardButton("🦓 ZebraSMS", callback_data="admin_prov_zebrasms", style=random_btn_style()),
+                InlineKeyboardButton("🌐 MK Network", callback_data="admin_prov_mknetwork", style=random_btn_style()),
+            InlineKeyboardButton("⚡ Zenex", callback_data="admin_prov_zenex", style=random_btn_style()),
             ],
             [
-                InlineKeyboardButton("🧪 Toggle Fake SMS 🟠", callback_data="admin_toggle_fake"),
-                InlineKeyboardButton("📢 Broadcast Msg 🔵", callback_data="admin_broadcast"),
+                InlineKeyboardButton("🧪 Toggle Fake SMS 🟠", callback_data="admin_toggle_fake", style=random_btn_style()),
+                InlineKeyboardButton("📢 Broadcast Msg 🔵", callback_data="admin_broadcast", style=random_btn_style()),
             ]
         ]
         fake_status = "🟢 ON" if fake_otp_settings["enabled"] else "🔴 OFF"
@@ -2173,7 +2546,7 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
 
     elif data.startswith("admin_add_"):
         prov = data.replace("admin_add_", "")
-        prov_label = "MK Network" if prov == "mknetwork" else "ZebraSMS"
+        prov_label = "Zenex" if prov == "zenex" else ("MK Network" if prov == "mknetwork" else "ZebraSMS")
         (context.user_data if isinstance(context.user_data, dict) else {})["waiting_for_range"] = prov
         (context.user_data if isinstance(context.user_data, dict) else {})["waiting_for_broadcast"] = False
         await query.message.reply_text(
@@ -2191,10 +2564,10 @@ async def admin_callback_handler(update: Update, context: ContextTypes.DEFAULT_T
             return
 
         keyboard = [
-            [InlineKeyboardButton(f"❌ Delete {r['flag']} {r['service']} ({r['range']}) 🔴", callback_data=f"admin_del_{r['service']}_{r['range']}")]
+            [InlineKeyboardButton(f"❌ Delete {r['flag']} {r['service']} ({r['range']}) 🔴", callback_data=f"admin_del_{r['service']}_{r['range']}", style=random_btn_style())]
             for r in managed_ranges
         ]
-        keyboard.append([InlineKeyboardButton("🔙 Back", callback_data=f"admin_prov_{prov}")])
+        keyboard.append([InlineKeyboardButton("🔙 Back", callback_data=f"admin_prov_{prov}", style=random_btn_style())])
         await query.edit_message_text(f"🗑 **Select range to delete:**", reply_markup=InlineKeyboardMarkup(keyboard))
 
     elif data.startswith("admin_del_"):
@@ -2245,6 +2618,21 @@ async def _allocate_single_provider_number(provider: str, range_val: str) -> tup
                     return alloc_key, num_val, country_val, int(req_id) if req_id is not None else None
         return None
 
+    if provider == "zenex" and zenex_client:
+        res = await zenex_client.get_number(range_val=range_val)
+        if isinstance(res, dict) and (res.get("meta", {}).get("code") == 200 or res.get("success") is True):
+            row = res.get("data")
+            if isinstance(row, list) and row:
+                row = row[0]
+            if isinstance(row, dict):
+                num_val = row.get("number") or row.get("copy") or (f"+{row['full_number']}" if row.get("full_number") else None)
+                country_val = row.get("country")
+                if num_val:
+                    digits_only = re.sub(r"\D", "", str(num_val))
+                    alloc_key = f"zenex_{digits_only}" if digits_only else str(num_val)
+                    return alloc_key, str(num_val), country_val, None
+        return None
+
     if zebrasms_client:
         res = await zebrasms_client.get_number(range_val=range_val)
         if isinstance(res, dict) and res.get("meta", {}).get("code") == 0:
@@ -2277,15 +2665,22 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
             await query.edit_message_text(f"⚠ No ranges found for service `{selected_service}`.", parse_mode="Markdown")
             return
 
+        seen_countries = set()
+        unique_country_ranges = []
+        for r in matching_ranges:
+            c_key = (r.get("country") or "").strip().lower()
+            if c_key and c_key not in seen_countries:
+                seen_countries.add(c_key)
+                unique_country_ranges.append(r)
+
         country_buttons = [
             InlineKeyboardButton(
-                f"{r['flag']} {r['country']} ({r['range']})",
-                callback_data=f"prov_{r.get('provider', 'zebrasms')}_{r['range']}"
-            )
-            for r in matching_ranges
+                f"{r['flag']} {r['country']}",
+                callback_data=f"prov_{r.get('provider', 'zebrasms')}_{r['range']}", style=random_btn_style())
+            for r in unique_country_ranges
         ]
         keyboard = [country_buttons[i:i + 2] for i in range(0, len(country_buttons), 2)]
-        keyboard.append([InlineKeyboardButton("🔙 Back to Services", callback_data="back_to_services")])
+        keyboard.append([InlineKeyboardButton("🔙 Back to Services", callback_data="back_to_services", style=random_btn_style())])
 
         await query.edit_message_text(
             f"🛠 *Selected Service:* `{selected_service}`\n\n👇 *Select Country / Active Range to allocate number:*",
@@ -2304,7 +2699,7 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
             await query.edit_message_text("⚠ No active social media ranges available right now.", parse_mode="Markdown")
             return
 
-        keyboard = [[InlineKeyboardButton(f"🛡️ {srv} 🟢", callback_data=f"get_srv_{srv}")] for srv in services]
+        keyboard = [[InlineKeyboardButton(f"🛡️ {srv} 🟢", callback_data=f"get_srv_{srv}", style=random_btn_style())] for srv in services]
         await query.edit_message_text("📱 *Select a Service:*", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard))
         return
 
@@ -2338,11 +2733,14 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
         )
 
         allocated_results = []
-        await asyncio.sleep(0.3)
-        raw_allocs = await asyncio.gather(
+        await asyncio.sleep(0.2)
+        raw_allocs = list(await asyncio.gather(
             _allocate_single_provider_number(chosen_provider, selected_range),
             _allocate_single_provider_number(chosen_provider, selected_range),
-        )
+        ))
+        if not any(raw_allocs):
+            await asyncio.sleep(0.3)
+            raw_allocs.append(await _allocate_single_provider_number(chosen_provider, selected_range))
         seen_nums = set()
         for entry in raw_allocs:
             if entry:
@@ -2375,25 +2773,26 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
                         "request_id": req_id,
                         "first_name": rand_fname,
                     }
+                    btn_flag = num_flag if (num_flag and num_flag != "🌐") else final_flag
+                    flag_prefix = f"{btn_flag} " if (btn_flag and btn_flag != "🌐") else ""
                     number_copy_buttons.append(
-                        [InlineKeyboardButton(f"📱 {allocated_num}", copy_text=CopyTextButton(text=str(allocated_num)))]
+                        [InlineKeyboardButton(f"{flag_prefix}{allocated_num}", copy_text=CopyTextButton(text=str(allocated_num)), style=random_btn_style())]
                     )
 
             msg = (
                 f"✅ **Allocated ({len(allocated_results)}x)!**\n\n"
                 f"👤 **First Name:** `{rand_fname}`\n"
-                f"👤 **Last Name:** `{rand_lname}`\n"
-                f"{final_flag} **Country:** {final_country_name}\n"
-                f"⏱ **Expires In:** ~15 mins"
+                f"👤 **Last Name:** `{rand_lname}`"
             )
 
+            action_row = [InlineKeyboardButton("🔄 Change 🟠", callback_data=f"change_{chosen_provider}_{selected_range}", style=random_btn_style())]
+            safe_ch_url = _sanitize_button_url(CHANNEL_URL)
+            if safe_ch_url:
+                action_row.append(InlineKeyboardButton("OTP 📢", url=safe_ch_url, style=random_btn_style()))
+
             keyboard_layout = number_copy_buttons + [
-                [InlineKeyboardButton("🔄 Change Number 🟠", callback_data=f"change_{chosen_provider}_{selected_range}")],
-                *([
-                        [InlineKeyboardButton("📢 Open OTP Channel 🔵", url=safe_ch_url)]
-                        for safe_ch_url in [_sanitize_button_url(CHANNEL_URL)]
-                        if safe_ch_url
-                    ]),
+                action_row,
+                [InlineKeyboardButton("🔙", callback_data="back_to_services", style=random_btn_style())],
             ]
             keyboard = InlineKeyboardMarkup(keyboard_layout)
 
@@ -2409,8 +2808,8 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
             )
         else:
             fallback_keyboard = InlineKeyboardMarkup([
-                [InlineKeyboardButton("🔄 Try Again", callback_data=data)],
-                [InlineKeyboardButton("🔙 Back to Services", callback_data="back_to_services")]
+                [InlineKeyboardButton("🔄 Try Again", callback_data=data, style=random_btn_style())],
+                [InlineKeyboardButton("🔙 Back to Services", callback_data="back_to_services", style=random_btn_style())]
             ])
             await loading_msg.edit_text(
                 f"❌ **Out of stock or API error hit.** Tap below to try again or choose another service.",
@@ -2425,7 +2824,7 @@ async def user_provision_callback_handler(update: Update, context: ContextTypes.
             totp = pyotp.TOTP(secret)
             code = totp.now()
             remaining = 30 - (int(asyncio.get_event_loop().time()) % 30)
-            refresh_keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Refresh Code", callback_data=f"refresh_2fa_{secret}")]])
+            refresh_keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Refresh Code", callback_data=f"refresh_2fa_{secret}", style=random_btn_style())]])
             await query.edit_message_text(f"🔐 *Generated 2FA Code*\n\n🔑 Code: `{code}`\n⏳ Valid for ~{remaining}s", parse_mode="Markdown", reply_markup=refresh_keyboard)
         except Exception:
             await query.edit_message_text("❌ Invalid 2FA secret key!")
@@ -2523,8 +2922,8 @@ def build_force_join_keyboard(missing_chats: list[dict]) -> InlineKeyboardMarkup
     for item in missing_chats:
         safe_u = _sanitize_button_url(item.get("url"))
         if safe_u:
-            rows.append([InlineKeyboardButton(f"📢 Join {item['title']}", url=safe_u)])
-    rows.append([InlineKeyboardButton("✅ I Have Joined / Verify", callback_data="verify_force_join")])
+            rows.append([InlineKeyboardButton(f"📢 Join {item['title']}", url=safe_u, style=random_btn_style())])
+    rows.append([InlineKeyboardButton("✅ I Have Joined / Verify", callback_data="verify_force_join", style=random_btn_style())])
     return InlineKeyboardMarkup(rows)
 
 
@@ -2642,6 +3041,10 @@ async def handle_group_chat_tracking(update: Update, context: ContextTypes.DEFAU
 
 
 async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.message
+    if not msg:
+        return
+
     chat = update.effective_chat
     user_chat_id = chat.id
     if chat and chat.type in ("group", "supergroup"):
@@ -2716,9 +3119,6 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         return
 
-    msg = update.message
-    if not msg:
-        return
     text = msg.text.strip() if msg.text else ""
 
     menu_buttons = ("Get Number", "Active Engine", "Live Feed", "Referrals", "My Profile", "2FA Online", "Support Hub")
@@ -2733,7 +3133,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
             totp = pyotp.TOTP(secret_key)
             code = totp.now()
             remaining = 30 - (int(asyncio.get_event_loop().time()) % 30)
-            refresh_keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Refresh Code", callback_data=f"refresh_2fa_{secret_key}")]])
+            refresh_keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Refresh Code", callback_data=f"refresh_2fa_{secret_key}", style=random_btn_style())]])
             await msg.reply_text(f"🔐 *Generated 2FA Code*\n\n🔑 Code: `{code}`\n⏳ Valid for ~{remaining}s", parse_mode="Markdown", reply_markup=refresh_keyboard)
         except Exception:
             await msg.reply_text("❌ Invalid 2FA secret key!", reply_markup=get_main_keyboard())
@@ -2781,7 +3181,7 @@ async def handle_text_messages(update: Update, context: ContextTypes.DEFAULT_TYP
             await msg.reply_text("⚠ No active social media ranges available right now.", parse_mode="Markdown")
             return
 
-        keyboard = [[InlineKeyboardButton(f"🛡️ {srv} 🟢", callback_data=f"get_srv_{srv}")] for srv in services]
+        keyboard = [[InlineKeyboardButton(f"🛡️ {srv} 🟢", callback_data=f"get_srv_{srv}", style=random_btn_style())] for srv in services]
         await msg.reply_text("📱 *Select a Service:*", parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(keyboard))
 
     elif "Active Engine" in text:
@@ -2834,6 +3234,7 @@ async def _start_background_workers(application) -> None:
     application.create_task(dispatch_consumer_loop(application))
     application.create_task(global_zebrasms_poller(application))
     application.create_task(global_mknetwork_poller(application))
+    application.create_task(global_zenex_poller(application))
     application.create_task(fake_sms_generator_loop(application))
     application.create_task(liveaccess_auto_refresh_loop())
 
