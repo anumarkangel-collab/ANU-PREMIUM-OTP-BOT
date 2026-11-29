@@ -1,4 +1,5 @@
 import asyncio
+import html
 import logging
 import os
 import re
@@ -1333,6 +1334,38 @@ async def auto_delete_allocation_message(context: ContextTypes.DEFAULT_TYPE, cha
             logging.error(f"Error auto-deleting message after 15 min: {e}")
 
 
+def _format_html_table_fallback(
+    header_title: str,
+    rows_spec: list[tuple[str, str, str]],
+    detail_line: str,
+) -> str:
+    """
+    Renders a clean, escape-safe HTML message with a monospace table block
+    that never breaks on special characters or unclosed Markdown markers.
+    """
+    safe_header = html.escape(header_title or "")
+    safe_detail = html.escape(detail_line or "")
+    col1_w = max((len((label or "").strip()) for _, label, _ in rows_spec), default=7)
+    col1_w = max(col1_w, 7)
+
+    lines = []
+    for icon, label, value in rows_spec:
+        icon_s = html.escape((icon or "").strip())
+        label_s = html.escape((label or "").strip())
+        val_s = html.escape((value or "").strip())
+        prefix = f"{icon_s} " if icon_s else ""
+        lines.append(f"{prefix}{label_s:<{col1_w}} | {val_s}")
+
+    table_html = "<pre>" + chr(10).join(lines) + "</pre>"
+    parts = []
+    if safe_header:
+        parts.append(f"<b>{safe_header}</b>")
+    parts.append(table_html)
+    if safe_detail:
+        parts.append(f"✅ <code>{safe_detail}</code>")
+    return chr(10).join(parts)
+
+
 def _build_send_rich_message_payload(
     chat_id: int,
     header_title: str,
@@ -1341,10 +1374,10 @@ def _build_send_rich_message_payload(
     reply_markup: InlineKeyboardMarkup | None = None,
 ) -> dict:
     """
-    Builds a Telegram Bot API 10.1+ sendRichMessage (InputRichMessage) payload
-    containing a structured table block and optional custom emoji IDs via CUSTOM_EMOJI_MAP.
+    Builds a Telegram Bot API 10.1+ sendRichMessage payload using Markdown table syntax
+    with optional custom emoji IDs via CUSTOM_EMOJI_MAP.
     """
-    custom_map_raw = os.getenv("CUSTOM_EMOJI_MAP", "").strip(" '\"")
+    custom_map_raw = os.getenv("CUSTOM_EMOJI_MAP", "").strip()
     custom_emoji_map: dict[str, str] = {}
     if custom_map_raw:
         try:
@@ -1354,52 +1387,57 @@ def _build_send_rich_message_payload(
         except Exception:
             pass
 
-    def rich_span(val: str, bold: bool = False, code: bool = False, custom_id: str | None = None) -> dict:
-        span: dict = {"type": "text", "text": val}
-        if custom_id:
-            span["custom_emoji_id"] = custom_id
-        if bold:
-            return {"type": "bold", "text": span}
-        if code:
-            return {"type": "code", "text": span}
-        return span
+    def md_cell(text_val: str) -> str:
+        return (text_val or "").replace("|", chr(92) + "|").replace(chr(10), " ").strip()
 
-    table_rows = []
+    md_lines = []
+    if header_title:
+        md_lines.append(f"**{md_cell(header_title)}**")
+        md_lines.append("")
+
+    md_lines.append("| Field | Details |")
+    md_lines.append("| --- | --- |")
     for icon, label, value in rows_spec:
-        icon_str = (icon or "").strip()
-        icon_custom_id = custom_emoji_map.get(icon_str)
-        left_content = []
-        if icon_str:
-            left_content.append(rich_span(f"{icon_str} ", bold=True, custom_id=icon_custom_id))
-        left_content.append(rich_span(label.strip(), bold=True))
+        icon_s = (icon or "").strip()
+        label_s = (label or "").strip()
+        val_s = (value or "").strip()
+        left_txt = f"{icon_s} **{md_cell(label_s)}**" if icon_s else f"**{md_cell(label_s)}**"
+        right_txt = f"**{md_cell(val_s)}**" if label_s.upper() == "CODE" else md_cell(val_s)
+        md_lines.append(f"| {left_txt} | {right_txt} |")
 
-        val_str = (value or "").strip()
-        right_content = []
-        parts = val_str.split(" ", 1)
-        if len(parts) == 2 and parts[0] in custom_emoji_map:
-            right_content.append(rich_span(f"{parts[0]} ", custom_id=custom_emoji_map[parts[0]]))
-            right_content.append(rich_span(parts[1], bold=(label.strip().upper() == "CODE")))
-        else:
-            right_content.append(rich_span(val_str, bold=(label.strip().upper() == "CODE")))
+    if detail_line:
+        md_lines.append("")
+        md_lines.append(f"✅ `{md_cell(detail_line)}`")
 
-        table_rows.append([
-            {"type": "table_cell", "content": left_content},
-            {"type": "table_cell", "content": right_content},
-        ])
-
-    blocks = [
-        {"type": "paragraph", "content": [rich_span(header_title, bold=True)]},
-        {"type": "table", "rows": table_rows},
-        {"type": "paragraph", "content": [rich_span(f"✅ {detail_line}", code=True)]},
-    ]
+    markdown_body = chr(10).join(md_lines)
+    entities = []
+    if custom_emoji_map:
+        search_start = 0
+        for emoji_char, emoji_id in custom_emoji_map.items():
+            if not emoji_char or not emoji_id:
+                continue
+            idx = markdown_body.find(emoji_char, search_start)
+            if idx == -1:
+                idx = markdown_body.find(emoji_char)
+            if idx != -1:
+                utf16_offset = len(markdown_body[:idx].encode("utf-16-le")) // 2
+                utf16_length = len(emoji_char.encode("utf-16-le")) // 2
+                entities.append({
+                    "type": "custom_emoji",
+                    "offset": utf16_offset,
+                    "length": utf16_length,
+                    "custom_emoji_id": str(emoji_id),
+                })
 
     payload: dict = {
         "chat_id": chat_id,
-        "rich_message": {
-            "type": "rich_message",
-            "blocks": blocks,
+        "content": {
+            "type": "markdown",
+            "text": markdown_body,
         },
     }
+    if entities:
+        payload["content"]["entities"] = entities
     if reply_markup:
         payload["reply_markup"] = reply_markup.to_dict()
     return payload
@@ -1415,10 +1453,15 @@ async def _send_native_table_or_fallback(
     reply_markup=None,
 ) -> bool:
     """
-    Calls Bot API 10.1+ sendRichMessage for a real Telegram table; automatically falls back
-    to Markdown if the Bot API server/version or client does not support sendRichMessage yet.
+    Attempts Bot API 10.1+ sendRichMessage for native Telegram table rendering;
+    automatically falls back to clean HTML formatting if sendRichMessage is unsupported.
     """
-    use_native = os.getenv("ENABLE_NATIVE_TABLES", "false").strip().lower() in ("1", "true", "yes", "on")
+    html_fallback = _format_html_table_fallback(
+        header_title=header_title,
+        rows_spec=rows_spec,
+        detail_line=detail_line,
+    )
+    use_native = os.getenv("ENABLE_NATIVE_TABLES", "true").strip().lower() in ("1", "true", "yes", "on")
     if use_native and getattr(bot, "token", None):
         api_base = getattr(bot, "base_url", "https://api.telegram.org/bot").rstrip("/")
         if api_base.endswith("/bot"):
@@ -1440,15 +1483,16 @@ async def _send_native_table_or_fallback(
                     if isinstance(data, dict) and data.get("ok"):
                         return True
                 else:
-                    logging.warning(f"[rich_message] /sendRichMessage HTTP {resp.status_code} (falling back to Markdown): {resp.text[:200]}")
+                    logging.warning(f"[rich_message] /sendRichMessage HTTP {resp.status_code} (falling back to HTML): {resp.text[:200]}")
         except Exception as e:
-            logging.warning(f"[rich_message] /sendRichMessage error for {chat_id} (falling back to Markdown): {e}")
+            logging.warning(f"[rich_message] /sendRichMessage error for {chat_id} (falling back to HTML): {e}")
 
     return await _safe_send_broadcast_message(
         bot=bot,
         chat_id=chat_id,
-        text=fallback_text,
+        text=html_fallback,
         reply_markup=reply_markup,
+        parse_mode="HTML",
     )
 
 
@@ -1457,6 +1501,7 @@ async def _safe_send_broadcast_message(
     chat_id: int,
     text: str,
     reply_markup=None,
+    parse_mode: str = "Markdown",
 ) -> bool:
     """Sends a broadcast message safely while respecting Telegram rate limits and blocked users."""
     for attempt in range(2):
@@ -1464,7 +1509,7 @@ async def _safe_send_broadcast_message(
             await bot.send_message(
                 chat_id=chat_id,
                 text=text,
-                parse_mode="Markdown",
+                parse_mode=parse_mode,
                 reply_markup=reply_markup,
             )
             return True
