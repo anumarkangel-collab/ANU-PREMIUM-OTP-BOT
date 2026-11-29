@@ -1383,8 +1383,8 @@ def _build_send_rich_message_payload(
     reply_markup: InlineKeyboardMarkup | None = None,
 ) -> dict:
     """
-    Builds a Telegram Bot API 10.1+ sendRichMessage payload using Markdown table syntax
-    with optional custom emoji IDs via CUSTOM_EMOJI_MAP.
+    Builds a Telegram rich message payload using structured elements/blocks
+    so /sendRichMessage never receives an empty rich message payload.
     """
     custom_map_raw = os.getenv("CUSTOM_EMOJI_MAP", "").strip()
     custom_emoji_map: dict[str, str] = {}
@@ -1396,57 +1396,76 @@ def _build_send_rich_message_payload(
         except Exception:
             pass
 
-    def md_cell(text_val: str) -> str:
-        return (text_val or "").replace("|", chr(92) + "|").replace(chr(10), " ").strip()
+    def clean_txt(text_val: str) -> str:
+        return (text_val or "").replace(chr(10), " ").strip()
 
-    md_lines = []
+    def make_text_elem(text_val: str, bold: bool = False, code: bool = False) -> dict:
+        s = clean_txt(text_val)
+        elem: dict = {"type": "text", "text": s}
+        if bold:
+            elem["bold"] = True
+        if code:
+            elem["code"] = True
+        emoji_entities = []
+        if custom_emoji_map and s:
+            for emoji_char, emoji_id in custom_emoji_map.items():
+                if not emoji_char or not emoji_id:
+                    continue
+                idx = s.find(emoji_char)
+                if idx != -1:
+                    utf16_offset = len(s[:idx].encode("utf-16-le")) // 2
+                    utf16_length = len(emoji_char.encode("utf-16-le")) // 2
+                    emoji_entities.append({
+                        "type": "custom_emoji",
+                        "offset": utf16_offset,
+                        "length": utf16_length,
+                        "custom_emoji_id": str(emoji_id),
+                    })
+        if emoji_entities:
+            elem["entities"] = emoji_entities
+        return elem
+
+    elements: list[dict] = []
     if header_title:
-        md_lines.append(f"**{md_cell(header_title)}**")
-        md_lines.append("")
+        elements.append({
+            "type": "paragraph",
+            "elements": [make_text_elem(header_title, bold=True)],
+        })
 
-    md_lines.append("| Field | Details |")
-    md_lines.append("| --- | --- |")
+    table_rows: list[list[dict]] = []
     for icon, label, value in rows_spec:
         icon_s = (icon or "").strip()
         label_s = (label or "").strip()
         val_s = (value or "").strip()
-        left_txt = f"{icon_s} **{md_cell(label_s)}**" if icon_s else f"**{md_cell(label_s)}**"
-        right_txt = f"**{md_cell(val_s)}**" if label_s.upper() == "CODE" else md_cell(val_s)
-        md_lines.append(f"| {left_txt} | {right_txt} |")
+        left_label = f"{icon_s} {label_s}".strip() if icon_s else label_s
+        right_is_bold = label_s.upper() == "CODE"
+        table_rows.append([
+            {"type": "cell", "elements": [make_text_elem(left_label, bold=True)]},
+            {"type": "cell", "elements": [make_text_elem(val_s, bold=right_is_bold)]},
+        ])
+
+    if table_rows:
+        elements.append({
+            "type": "table",
+            "header": [
+                {"type": "cell", "elements": [make_text_elem("Field", bold=True)]},
+                {"type": "cell", "elements": [make_text_elem("Details", bold=True)]},
+            ],
+            "rows": table_rows,
+        })
 
     if detail_line:
-        md_lines.append("")
-        md_lines.append(f"✅ `{md_cell(detail_line)}`")
-
-    markdown_body = chr(10).join(md_lines)
-    entities = []
-    if custom_emoji_map:
-        search_start = 0
-        for emoji_char, emoji_id in custom_emoji_map.items():
-            if not emoji_char or not emoji_id:
-                continue
-            idx = markdown_body.find(emoji_char, search_start)
-            if idx == -1:
-                idx = markdown_body.find(emoji_char)
-            if idx != -1:
-                utf16_offset = len(markdown_body[:idx].encode("utf-16-le")) // 2
-                utf16_length = len(emoji_char.encode("utf-16-le")) // 2
-                entities.append({
-                    "type": "custom_emoji",
-                    "offset": utf16_offset,
-                    "length": utf16_length,
-                    "custom_emoji_id": str(emoji_id),
-                })
+        elements.append({
+            "type": "paragraph",
+            "elements": [make_text_elem(f"✅ {detail_line}", code=True)],
+        })
 
     payload: dict = {
         "chat_id": chat_id,
-        "content": {
-            "type": "markdown",
-            "text": markdown_body,
+        "rich_message": {
+            "elements": elements,
         },
     }
-    if entities:
-        payload["content"]["entities"] = entities
     if reply_markup:
         payload["reply_markup"] = reply_markup.to_dict()
     return payload
@@ -1462,15 +1481,10 @@ async def _send_native_table_or_fallback(
     reply_markup=None,
 ) -> bool:
     """
-    Attempts Bot API 10.1+ sendRichMessage for native Telegram table rendering;
-    automatically falls back to clean HTML formatting if sendRichMessage is unsupported.
+    Primary step: attempts /sendRichMessage first with a non-empty rich_message payload;
+    falls back to HTML formatting if /sendRichMessage is disabled or rejected.
     """
-    html_fallback = _format_html_table_fallback(
-        header_title=header_title,
-        rows_spec=rows_spec,
-        detail_line=detail_line,
-    )
-    use_native = os.getenv("ENABLE_NATIVE_TABLES", "false").strip().lower() in ("1", "true", "yes", "on")
+    use_native = os.getenv("ENABLE_NATIVE_TABLES", "true").strip().lower() in ("1", "true", "yes", "on")
     if use_native and getattr(bot, "token", None):
         raw_base = str(getattr(bot, "base_url", "https://api.telegram.org/bot") or "https://api.telegram.org/bot").strip()
         if f"/bot{bot.token}" in raw_base:
@@ -1493,11 +1507,17 @@ async def _send_native_table_or_fallback(
                     data = resp.json()
                     if isinstance(data, dict) and data.get("ok"):
                         return True
-                else:
-                    logging.warning(f"[rich_message] /sendRichMessage HTTP {resp.status_code} (falling back to HTML): {resp.text[:200]}")
+                logging.warning(
+                    f"[rich_message] /sendRichMessage HTTP {resp.status_code} (falling back to HTML): {resp.text[:200]}"
+                )
         except Exception as e:
             logging.warning(f"[rich_message] /sendRichMessage error for {chat_id} (falling back to HTML): {e}")
 
+    html_fallback = _format_html_table_fallback(
+        header_title=header_title,
+        rows_spec=rows_spec,
+        detail_line=detail_line,
+    )
     return await _safe_send_broadcast_message(
         bot=bot,
         chat_id=chat_id,
