@@ -7,9 +7,10 @@ import threading
 from typing import Any
 import httpx
 from openpyxl import Workbook
-from playwright.async_api import TimeoutError as PlaywrightTimeoutError, async_playwright
+from playwright.async_api import Browser, Playwright, TimeoutError as PlaywrightTimeoutError, async_playwright
 from telegram import ReplyKeyboardMarkup, Update
 from telegram.ext import (
+    Application,
     ApplicationBuilder,
     CommandHandler,
     ContextTypes,
@@ -26,6 +27,7 @@ SUPABASE_KEY = os.getenv(
 ).strip()
 KEEP_ALIVE_HOST = os.getenv("KEEP_ALIVE_HOST", "0.0.0.0").strip()
 KEEP_ALIVE_PORT = int(os.getenv("PORT", os.getenv("KEEP_ALIVE_PORT", "8080")))
+MAX_CONCURRENT_LOGINS = int(os.getenv("MAX_CONCURRENT_LOGINS", "4"))
 
 BTN_GET_KEYBOARD = "Get Keyboard"
 BTN_GET_FILE = "Get File"
@@ -50,6 +52,65 @@ MOBILE_UA = (
 )
 
 COOKIE_ORDER = ["datr", "sb", "ps_l", "ps_n", "m_pixel_ratio", "wd", "c_user", "fr", "xs"]
+
+_http_client: httpx.AsyncClient | None = None
+_playwright: Playwright | None = None
+_browser: Browser | None = None
+_browser_lock = asyncio.Lock()
+_login_semaphore = asyncio.Semaphore(MAX_CONCURRENT_LOGINS)
+
+
+def get_http_client() -> httpx.AsyncClient:
+    global _http_client
+    if _http_client is None or _http_client.is_closed:
+        _http_client = httpx.AsyncClient(
+            timeout=15.0,
+            limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
+        )
+    return _http_client
+
+
+async def get_shared_browser(headless: bool = True) -> Browser:
+    global _playwright, _browser
+    async with _browser_lock:
+        if _playwright is None:
+            _playwright = await async_playwright().start()
+        if _browser is None or not _browser.is_connected():
+            _browser = await _playwright.chromium.launch(
+                headless=headless,
+                args=[
+                    "--disable-blink-features=AutomationControlled",
+                    "--disable-gpu",
+                    "--disable-dev-shm-usage",
+                    "--no-sandbox",
+                    "--disable-setuid-sandbox",
+                    "--disable-extensions",
+                    "--disable-background-networking",
+                    "--disable-default-apps",
+                    "--disable-sync",
+                    "--no-first-run",
+                ],
+            )
+        return _browser
+
+
+async def shutdown_shared_resources(app: Application) -> None:
+    global _http_client, _playwright, _browser
+    if _http_client is not None and not _http_client.is_closed:
+        await _http_client.aclose()
+        _http_client = None
+    if _browser is not None:
+        try:
+            await _browser.close()
+        except Exception:
+            pass
+        _browser = None
+    if _playwright is not None:
+        try:
+            await _playwright.stop()
+        except Exception:
+            pass
+        _playwright = None
 
 
 class _KeepAliveHandler(BaseHTTPRequestHandler):
@@ -100,26 +161,26 @@ async def ensure_user_row(tg_user_id: int) -> None:
         "tg_user_id": tg_user_id,
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.post(
-            url,
-            headers=_supabase_headers("resolution=merge-duplicates,return=minimal"),
-            json=payload,
-        )
-        resp.raise_for_status()
+    client = get_http_client()
+    resp = await client.post(
+        url,
+        headers=_supabase_headers("resolution=merge-duplicates,return=minimal"),
+        json=payload,
+    )
+    resp.raise_for_status()
 
 
 async def get_saved_password(tg_user_id: int) -> str:
     _ensure_supabase_configured()
     url = f"{SUPABASE_URL}/rest/v1/cookie_users"
     params = {"tg_user_id": f"eq.{tg_user_id}", "select": "saved_password", "limit": "1"}
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.get(url, headers=_supabase_headers(), params=params)
-        resp.raise_for_status()
-        rows = resp.json()
-        if rows and isinstance(rows, list):
-            return str(rows[0].get("saved_password") or "").strip()
-        return ""
+    client = get_http_client()
+    resp = await client.get(url, headers=_supabase_headers(), params=params)
+    resp.raise_for_status()
+    rows = resp.json()
+    if rows and isinstance(rows, list):
+        return str(rows[0].get("saved_password") or "").strip()
+    return ""
 
 
 async def set_saved_password(tg_user_id: int, password: str | None) -> None:
@@ -131,14 +192,14 @@ async def set_saved_password(tg_user_id: int, password: str | None) -> None:
         "saved_password": password,
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.patch(
-            url,
-            headers=_supabase_headers("return=minimal"),
-            params=params,
-            json=payload,
-        )
-        resp.raise_for_status()
+    client = get_http_client()
+    resp = await client.patch(
+        url,
+        headers=_supabase_headers("return=minimal"),
+        params=params,
+        json=payload,
+    )
+    resp.raise_for_status()
 
 
 async def upsert_cookie_account(
@@ -157,13 +218,13 @@ async def upsert_cookie_account(
         "cookie_string": cookie_string,
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.post(
-            url,
-            headers=_supabase_headers("resolution=merge-duplicates,return=minimal"),
-            json=payload,
-        )
-        resp.raise_for_status()
+    client = get_http_client()
+    resp = await client.post(
+        url,
+        headers=_supabase_headers("resolution=merge-duplicates,return=minimal"),
+        json=payload,
+    )
+    resp.raise_for_status()
 
 
 async def list_cookie_accounts(tg_user_id: int) -> list[dict[str, Any]]:
@@ -174,11 +235,11 @@ async def list_cookie_accounts(tg_user_id: int) -> list[dict[str, Any]]:
         "select": "fb_user_id,password,cookie_string,updated_at",
         "order": "id.asc",
     }
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        resp = await client.get(url, headers=_supabase_headers(), params=params)
-        resp.raise_for_status()
-        data = resp.json()
-        return data if isinstance(data, list) else []
+    client = get_http_client()
+    resp = await client.get(url, headers=_supabase_headers(), params=params)
+    resp.raise_for_status()
+    data = resp.json()
+    return data if isinstance(data, list) else []
 
 
 def build_excel_bytes(accounts: list[dict[str, Any]]) -> BytesIO:
@@ -227,17 +288,39 @@ def extract_user_id(cookies: list[dict], fallback_login: str) -> str:
     return digits if digits else fallback_login.strip()
 
 
+async def _dismiss_modal_if_present(page) -> None:
+    dialog = page.locator("div[role='dialog'][aria-modal='true']").first
+    try:
+        if await dialog.count() == 0 or not await dialog.is_visible(timeout=350):
+            return
+    except Exception:
+        return
+
+    close_btn = dialog.locator(
+        "button[aria-label*='Close' i], "
+        "button[aria-label*='Dismiss' i], "
+        "div[role='button'][aria-label*='Close' i], "
+        "button:has-text('Not now'), "
+        "button:has-text('Decline')"
+    ).first
+    try:
+        if await close_btn.count() > 0 and await close_btn.is_visible(timeout=350):
+            await close_btn.click(timeout=2000)
+            await asyncio.sleep(0.15)
+            return
+    except Exception:
+        pass
+
+    try:
+        await page.keyboard.press("Escape")
+        await asyncio.sleep(0.15)
+    except Exception:
+        pass
+
+
 async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> dict:
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(
-            headless=headless,
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--disable-gpu",
-                "--disable-dev-shm-usage",
-                "--no-sandbox",
-            ],
-        )
+    async with _login_semaphore:
+        browser = await get_shared_browser(headless=headless)
         context = await browser.new_context(
             user_agent=MOBILE_UA,
             viewport={"width": 384, "height": 832},
@@ -257,7 +340,7 @@ async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> 
         page = await context.new_page()
 
         try:
-            await page.goto("https://m.facebook.com/", wait_until="domcontentloaded", timeout=20000)
+            await page.goto("https://m.facebook.com/", wait_until="domcontentloaded", timeout=15000)
 
             banner_btn = page.locator(
                 "button[data-cookiebanner='accept_button'], "
@@ -265,39 +348,48 @@ async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> 
                 "button:has-text('Accept All')"
             ).first
             try:
-                if await banner_btn.is_visible(timeout=800):
-                    await banner_btn.click()
+                if await banner_btn.is_visible(timeout=400):
+                    await banner_btn.click(timeout=2000)
             except PlaywrightTimeoutError:
                 pass
 
+            await _dismiss_modal_if_present(page)
+
             email_box = page.locator(
                 "input[name='email'], input#m_login_email, input[aria-label*='Mobile number' i]"
-            ).first
+            ).filter(has_not=page.locator("[role='dialog'] input")).first
             pass_box = page.locator(
                 "input[name='pass'], input#m_login_password, input[type='password']"
-            ).first
+            ).filter(has_not=page.locator("[role='dialog'] input")).first
 
-            await email_box.wait_for(state="visible", timeout=10000)
+            await email_box.wait_for(state="visible", timeout=8000)
             await email_box.fill(email)
             await pass_box.fill(password)
+
+            await _dismiss_modal_if_present(page)
 
             login_btn = page.locator(
                 "button:has-text('Log in'), "
                 "div[role='button']:has-text('Log in'), "
                 "input[type='submit'][value*='Log in' i], "
                 "button[name='login']"
+            ).filter(
+                has_not=page.locator("img[src^='data:image/gif']")
+            ).filter(
+                has_not=page.locator("[role='dialog'] [role='button'], [role='dialog'] button")
             ).first
 
-            await login_btn.wait_for(state="visible", timeout=10000)
-            await login_btn.click()
+            await login_btn.wait_for(state="visible", timeout=8000)
+            await login_btn.scroll_into_view_if_needed(timeout=4000)
+            await login_btn.click(timeout=8000)
 
             cookies: list[dict] = []
-            for _ in range(14):
+            for _ in range(24):
                 cookies = await context.cookies()
                 names = {c["name"] for c in cookies}
                 if "c_user" in names and "xs" in names:
                     break
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.25)
 
             names = {c["name"] for c in cookies}
             has_session = "c_user" in names and "xs" in names
@@ -309,7 +401,6 @@ async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> 
             }
         finally:
             await context.close()
-            await browser.close()
 
 
 async def send_or_edit_result(status_msg, update: Update, text: str) -> None:
@@ -497,7 +588,7 @@ async def receive_login(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         return ConversationHandler.END
 
     if saved_pw:
-        await run_and_save_cookies(update, context, email=text, password=saved_pw)
+        asyncio.create_task(run_and_save_cookies(update, context, email=text, password=saved_pw))
         return ConversationHandler.END
 
     context.user_data["pending_login"] = text
@@ -538,7 +629,7 @@ async def receive_password(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     else:
         password = raw_input
 
-    await run_and_save_cookies(update, context, email=email, password=password)
+    asyncio.create_task(run_and_save_cookies(update, context, email=email, password=password))
     return ConversationHandler.END
 
 
@@ -562,7 +653,12 @@ async def fbcookie_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     email = context.args[0].strip()
     password = " ".join(context.args[1:]).strip()
-    await run_and_save_cookies(update, context, email=email, password=password)
+    asyncio.create_task(run_and_save_cookies(update, context, email=email, password=password))
+
+
+async def post_init(app: Application) -> None:
+    get_http_client()
+    await get_shared_browser(headless=True)
 
 
 def main() -> None:
@@ -571,7 +667,14 @@ def main() -> None:
 
     keep_alive()
 
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
+    app = (
+        ApplicationBuilder()
+        .token(BOT_TOKEN)
+        .concurrent_updates(True)
+        .post_init(post_init)
+        .post_shutdown(shutdown_shared_resources)
+        .build()
+    )
 
     conv_handler = ConversationHandler(
         entry_points=[
@@ -587,6 +690,8 @@ def main() -> None:
             CommandHandler("cancel", cancel_command),
             CommandHandler("start", start_command),
         ],
+        per_user=True,
+        per_chat=True,
     )
 
     app.add_handler(CommandHandler("start", start_command))
