@@ -58,6 +58,15 @@ _playwright: Playwright | None = None
 _browser: Browser | None = None
 _browser_lock = asyncio.Lock()
 _login_semaphore = asyncio.Semaphore(MAX_CONCURRENT_LOGINS)
+_user_export_locks: dict[int, asyncio.Lock] = {}
+
+
+def _get_user_export_lock(tg_user_id: int) -> asyncio.Lock:
+    lock = _user_export_locks.get(tg_user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _user_export_locks[tg_user_id] = lock
+    return lock
 
 
 def get_http_client() -> httpx.AsyncClient:
@@ -232,7 +241,7 @@ async def list_cookie_accounts(tg_user_id: int) -> list[dict[str, Any]]:
     url = f"{SUPABASE_URL}/rest/v1/cookie_accounts"
     params = {
         "tg_user_id": f"eq.{tg_user_id}",
-        "select": "fb_user_id,password,cookie_string,updated_at",
+        "select": "id,fb_user_id,password,cookie_string,updated_at",
         "order": "id.asc",
     }
     client = get_http_client()
@@ -240,6 +249,23 @@ async def list_cookie_accounts(tg_user_id: int) -> list[dict[str, Any]]:
     resp.raise_for_status()
     data = resp.json()
     return data if isinstance(data, list) else []
+
+
+async def delete_cookie_accounts(tg_user_id: int, row_ids: list[Any] | None = None) -> None:
+    _ensure_supabase_configured()
+    url = f"{SUPABASE_URL}/rest/v1/cookie_accounts"
+    params: dict[str, str] = {"tg_user_id": f"eq.{tg_user_id}"}
+    if row_ids:
+        clean_ids = ",".join(str(rid) for rid in row_ids if rid is not None)
+        if clean_ids:
+            params["id"] = f"in.({clean_ids})"
+    client = get_http_client()
+    resp = await client.delete(
+        url,
+        headers=_supabase_headers("return=minimal"),
+        params=params,
+    )
+    resp.raise_for_status()
 
 
 def build_excel_bytes(accounts: list[dict[str, Any]]) -> BytesIO:
@@ -460,7 +486,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await update.message.reply_text(
         f"Cookie Extractor ready! Use the buttons below:\n"
         f"• {BTN_GET_KEYBOARD}: Add an account & extract cookies\n"
-        f"• {BTN_GET_FILE}: Export your Supabase cookies to Excel\n"
+        f"• {BTN_GET_FILE}: Download Excel & clear exported rows from Supabase\n"
         f"• {BTN_SAVE_PASSWORD}: Save a default password ({pw_status})\n"
         f"• {BTN_CLEAR_PW}: Remove your saved password",
         reply_markup=MAIN_KEYBOARD,
@@ -542,30 +568,48 @@ async def send_excel_file(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     tg_user_id = update.effective_user.id
-    try:
-        accounts = await list_cookie_accounts(tg_user_id)
-    except Exception as exc:
-        await update.message.reply_text(
-            f"Failed to read cookies from Supabase: {exc}",
-            reply_markup=MAIN_KEYBOARD,
-        )
-        return
+    async with _get_user_export_lock(tg_user_id):
+        try:
+            accounts = await list_cookie_accounts(tg_user_id)
+        except Exception as exc:
+            await update.message.reply_text(
+                f"Failed to read cookies from Supabase: {exc}",
+                reply_markup=MAIN_KEYBOARD,
+            )
+            return
 
-    if not accounts:
-        await update.message.reply_text(
-            f"No saved accounts in Supabase yet. Tap {BTN_GET_KEYBOARD} first.",
-            reply_markup=MAIN_KEYBOARD,
-        )
-        return
+        if not accounts:
+            await update.message.reply_text(
+                f"No saved accounts in Supabase yet. Tap {BTN_GET_KEYBOARD} first.",
+                reply_markup=MAIN_KEYBOARD,
+            )
+            return
 
-    excel_buf = build_excel_bytes(accounts)
-    filename = f"cookies_{tg_user_id}.xlsx"
-    await update.message.reply_document(
-        document=excel_buf,
-        filename=filename,
-        caption="Exported from Supabase. Saved accounts remain safely stored in Supabase.",
-        reply_markup=MAIN_KEYBOARD,
-    )
+        excel_buf = build_excel_bytes(accounts)
+        filename = f"cookies_{tg_user_id}.xlsx"
+        row_ids = [acc.get("id") for acc in accounts if acc.get("id") is not None]
+
+        try:
+            await update.message.reply_document(
+                document=excel_buf,
+                filename=filename,
+                caption="Here is your Excel file. Exported records have been deleted from Supabase—new logins will start a fresh list.",
+                reply_markup=MAIN_KEYBOARD,
+            )
+        except Exception as exc:
+            await update.message.reply_text(
+                f"Failed to send Excel file (records were NOT deleted from Supabase): {exc}",
+                reply_markup=MAIN_KEYBOARD,
+            )
+            return
+
+        try:
+            await delete_cookie_accounts(tg_user_id, row_ids=row_ids)
+        except Exception as exc:
+            await update.message.reply_text(
+                f"File sent, but failed to delete records from Supabase: {exc}",
+                reply_markup=MAIN_KEYBOARD,
+            )
 
 
 async def receive_login(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
