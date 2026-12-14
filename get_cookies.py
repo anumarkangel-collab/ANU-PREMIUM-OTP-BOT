@@ -314,34 +314,47 @@ def extract_user_id(cookies: list[dict], fallback_login: str) -> str:
     return digits if digits else fallback_login.strip()
 
 
-async def _dismiss_modal_if_present(page) -> None:
-    dialog = page.locator("div[role='dialog'][aria-modal='true']").first
-    try:
-        if await dialog.count() == 0 or not await dialog.is_visible(timeout=350):
+async def _dismiss_modal_if_present(page, timeout_ms: int = 2000) -> None:
+    for _ in range(2):
+        dialog = page.locator("div[role='dialog'][aria-modal='true']").first
+        try:
+            if await dialog.count() == 0 or not await dialog.is_visible(timeout=300):
+                return
+        except Exception:
             return
-    except Exception:
-        return
 
-    close_btn = dialog.locator(
-        "button[aria-label*='Close' i], "
-        "button[aria-label*='Dismiss' i], "
-        "div[role='button'][aria-label*='Close' i], "
-        "button:has-text('Not now'), "
-        "button:has-text('Decline')"
-    ).first
-    try:
-        if await close_btn.count() > 0 and await close_btn.is_visible(timeout=350):
-            await close_btn.click(timeout=2000)
-            await asyncio.sleep(0.15)
-            return
-    except Exception:
-        pass
+        close_candidates = dialog.locator(
+            "button[aria-label*='Close' i], "
+            "button[aria-label*='Dismiss' i], "
+            "div[role='button'][aria-label*='Close' i], "
+            "button:has-text('Not now'), "
+            "button:has-text('Decline'), "
+            "button:has-text('Cancel')"
+        )
+        clicked_close = False
+        try:
+            count = await close_candidates.count()
+            for i in range(count):
+                btn = close_candidates.nth(i)
+                try:
+                    if await btn.is_visible(timeout=250):
+                        await btn.click(timeout=1500)
+                        await dialog.wait_for(state="hidden", timeout=timeout_ms)
+                        clicked_close = True
+                        break
+                except Exception:
+                    continue
+        except Exception:
+            pass
 
-    try:
-        await page.keyboard.press("Escape")
-        await asyncio.sleep(0.15)
-    except Exception:
-        pass
+        if not clicked_close:
+            try:
+                await page.keyboard.press("Escape")
+                await dialog.wait_for(state="hidden", timeout=1500)
+            except Exception:
+                pass
+
+        await asyncio.sleep(0.1)
 
 
 async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> dict:
@@ -394,6 +407,8 @@ async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> 
 
             await _dismiss_modal_if_present(page)
 
+            await _dismiss_modal_if_present(page)
+
             login_btn = page.locator(
                 "button:has-text('Log in'), "
                 "div[role='button']:has-text('Log in'), "
@@ -407,7 +422,15 @@ async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> 
 
             await login_btn.wait_for(state="visible", timeout=8000)
             await login_btn.scroll_into_view_if_needed(timeout=4000)
-            await login_btn.click(timeout=8000)
+            await _dismiss_modal_if_present(page)
+            try:
+                await login_btn.click(timeout=6000)
+            except PlaywrightTimeoutError:
+                await _dismiss_modal_if_present(page)
+                try:
+                    await login_btn.click(timeout=4000)
+                except Exception:
+                    await pass_box.press("Enter")
 
             cookies: list[dict] = []
             for _ in range(24):
