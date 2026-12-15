@@ -237,7 +237,6 @@ async def upsert_cookie_account(
     )
     resp.raise_for_status()
 
-    # Fast exact count using Prefer: count=exact and Range: 0-0
     count_url = f"{SUPABASE_URL}/rest/v1/cookie_accounts"
     headers = {
         **_supabase_headers("count=exact"),
@@ -418,7 +417,6 @@ async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> 
             service_workers="block",
         )
 
-        # Abort heavy media/fonts/stylesheets/tracking scripts for speed
         blocked_substrings = (
             "google-analytics",
             "googletagmanager",
@@ -481,7 +479,7 @@ async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> 
                 "input[type='submit'][value*='Log in' i], "
                 "button[name='login']"
             ).filter(
-                has_not=page.locator("img[src^'data:image/gif']")
+                has_not=page.locator('img[src^="data:image/gif"]')
             ).filter(
                 has_not=page.locator("[role='dialog'] [role='button'], [role='dialog'] button")
             ).first
@@ -498,7 +496,6 @@ async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> 
                 except Exception:
                     await pass_box.press("Enter")
 
-            # Ultra-fast cookie polling (100ms intervals up to ~6s)
             cookies: list[dict] = []
             for _ in range(60):
                 cookies = await context.cookies()
