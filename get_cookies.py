@@ -37,8 +37,8 @@ BTN_CLEAR_PW = "Clear Saved Password"
 
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
     [
-        [BTN_GET_KEYBOARD, BTN_GET_FILE],
-        [BTN_SAVE_PASSWORD, BTN_CLEAR_PW],
+        [BTN_GET_COOKIES_🥘, BTN_GET_FILE_💾],
+        [BTN_SAVE_PASSWORD_🔑, BTN_CLEAR_PW],
     ],
     resize_keyboard=True,
 )
