@@ -27,7 +27,7 @@ SUPABASE_KEY = os.getenv(
 ).strip()
 KEEP_ALIVE_HOST = os.getenv("KEEP_ALIVE_HOST", "0.0.0.0").strip()
 KEEP_ALIVE_PORT = int(os.getenv("PORT", os.getenv("KEEP_ALIVE_PORT", "8080")))
-MAX_CONCURRENT_LOGINS = int(os.getenv("MAX_CONCURRENT_LOGINS", "4"))
+MAX_CONCURRENT_LOGINS = int(os.getenv("MAX_CONCURRENT_LOGINS", "6"))
 
 BTN_GET_KEYBOARD = "Get Keyboard"
 BTN_GET_FILE = "Get File"
@@ -73,8 +73,8 @@ def get_http_client() -> httpx.AsyncClient:
     global _http_client
     if _http_client is None or _http_client.is_closed:
         _http_client = httpx.AsyncClient(
-            timeout=15.0,
-            limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
+            timeout=12.0,
+            limits=httpx.Limits(max_keepalive_connections=30, max_connections=80),
         )
     return _http_client
 
@@ -98,6 +98,8 @@ async def get_shared_browser(headless: bool = True) -> Browser:
                     "--disable-default-apps",
                     "--disable-sync",
                     "--no-first-run",
+                    "--disable-features=TranslateUI,BlinkGenPropertyTrees",
+                    "--mute-audio",
                 ],
             )
         return _browser
@@ -216,7 +218,7 @@ async def upsert_cookie_account(
     fb_user_id: str,
     password: str,
     cookie_string: str,
-) -> None:
+) -> int:
     _ensure_supabase_configured()
     await ensure_user_row(tg_user_id)
     url = f"{SUPABASE_URL}/rest/v1/cookie_accounts?on_conflict=tg_user_id,fb_user_id"
@@ -235,6 +237,26 @@ async def upsert_cookie_account(
     )
     resp.raise_for_status()
 
+    # Fast exact count using Prefer: count=exact and Range: 0-0
+    count_url = f"{SUPABASE_URL}/rest/v1/cookie_accounts"
+    headers = {
+        **_supabase_headers("count=exact"),
+        "Range": "0-0",
+    }
+    count_resp = await client.get(
+        count_url,
+        headers=headers,
+        params={"tg_user_id": f"eq.{tg_user_id}", "select": "id"},
+    )
+    count_resp.raise_for_status()
+    content_range = count_resp.headers.get("content-range", "")
+    if "/" in content_range:
+        total_part = content_range.split("/", 1)[1].strip()
+        if total_part.isdigit():
+            return int(total_part)
+    rows = count_resp.json()
+    return len(rows) if isinstance(rows, list) else 0
+
 
 async def list_cookie_accounts(tg_user_id: int) -> list[dict[str, Any]]:
     _ensure_supabase_configured()
@@ -249,6 +271,29 @@ async def list_cookie_accounts(tg_user_id: int) -> list[dict[str, Any]]:
     resp.raise_for_status()
     data = resp.json()
     return data if isinstance(data, list) else []
+
+
+async def count_cookie_accounts(tg_user_id: int) -> int:
+    _ensure_supabase_configured()
+    url = f"{SUPABASE_URL}/rest/v1/cookie_accounts"
+    headers = {
+        **_supabase_headers("count=exact"),
+        "Range": "0-0",
+    }
+    client = get_http_client()
+    resp = await client.get(
+        url,
+        headers=headers,
+        params={"tg_user_id": f"eq.{tg_user_id}", "select": "id"},
+    )
+    resp.raise_for_status()
+    content_range = resp.headers.get("content-range", "")
+    if "/" in content_range:
+        total_part = content_range.split("/", 1)[1].strip()
+        if total_part.isdigit():
+            return int(total_part)
+    rows = resp.json()
+    return len(rows) if isinstance(rows, list) else 0
 
 
 async def delete_cookie_accounts(tg_user_id: int, row_ids: list[Any] | None = None) -> None:
@@ -314,11 +359,16 @@ def extract_user_id(cookies: list[dict], fallback_login: str) -> str:
     return digits if digits else fallback_login.strip()
 
 
-async def _dismiss_modal_if_present(page, timeout_ms: int = 2000) -> None:
+def _md_code(val: str) -> str:
+    clean = str(val or "").replace("`", "'")
+    return f"`{clean}`"
+
+
+async def _dismiss_modal_if_present(page, timeout_ms: int = 800) -> None:
     for _ in range(2):
         dialog = page.locator("div[role='dialog'][aria-modal='true']").first
         try:
-            if await dialog.count() == 0 or not await dialog.is_visible(timeout=300):
+            if await dialog.count() == 0 or not await dialog.is_visible(timeout=150):
                 return
         except Exception:
             return
@@ -337,8 +387,8 @@ async def _dismiss_modal_if_present(page, timeout_ms: int = 2000) -> None:
             for i in range(count):
                 btn = close_candidates.nth(i)
                 try:
-                    if await btn.is_visible(timeout=250):
-                        await btn.click(timeout=1500)
+                    if await btn.is_visible(timeout=120):
+                        await btn.click(timeout=900)
                         await dialog.wait_for(state="hidden", timeout=timeout_ms)
                         clicked_close = True
                         break
@@ -350,11 +400,9 @@ async def _dismiss_modal_if_present(page, timeout_ms: int = 2000) -> None:
         if not clicked_close:
             try:
                 await page.keyboard.press("Escape")
-                await dialog.wait_for(state="hidden", timeout=1500)
+                await dialog.wait_for(state="hidden", timeout=700)
             except Exception:
                 pass
-
-        await asyncio.sleep(0.1)
 
 
 async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> dict:
@@ -367,19 +415,39 @@ async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> 
             is_mobile=True,
             has_touch=True,
             locale="en-US",
+            service_workers="block",
+        )
+
+        # Abort heavy media/fonts/stylesheets/tracking scripts for speed
+        blocked_substrings = (
+            "google-analytics",
+            "googletagmanager",
+            "doubleclick",
+            "fbevents",
+            "pixel",
+            "analytics",
+            "logging",
+            "/tr/",
+            "/gen_204",
         )
 
         async def route_handler(route):
-            if route.request.resource_type in {"image", "media", "font", "stylesheet"}:
+            req = route.request
+            if req.resource_type in {"image", "media", "font", "stylesheet"}:
                 await route.abort()
-            else:
-                await route.continue_()
+                return
+            url_lower = req.url.lower()
+            if any(b in url_lower for b in blocked_substrings):
+                await route.abort()
+                return
+            await route.continue_()
 
         await context.route("**/*", route_handler)
         page = await context.new_page()
+        page.set_default_timeout(5000)
 
         try:
-            await page.goto("https://m.facebook.com/", wait_until="domcontentloaded", timeout=15000)
+            await page.goto("https://m.facebook.com/", wait_until="domcontentloaded", timeout=12000)
 
             banner_btn = page.locator(
                 "button[data-cookiebanner='accept_button'], "
@@ -387,8 +455,8 @@ async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> 
                 "button:has-text('Accept All')"
             ).first
             try:
-                if await banner_btn.is_visible(timeout=400):
-                    await banner_btn.click(timeout=2000)
+                if await banner_btn.is_visible(timeout=200):
+                    await banner_btn.click(timeout=900)
             except PlaywrightTimeoutError:
                 pass
 
@@ -401,11 +469,9 @@ async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> 
                 "input[name='pass'], input#m_login_password, input[type='password']"
             ).filter(has_not=page.locator("[role='dialog'] input")).first
 
-            await email_box.wait_for(state="visible", timeout=8000)
+            await email_box.wait_for(state="visible", timeout=6000)
             await email_box.fill(email)
             await pass_box.fill(password)
-
-            await _dismiss_modal_if_present(page)
 
             await _dismiss_modal_if_present(page)
 
@@ -415,30 +481,31 @@ async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> 
                 "input[type='submit'][value*='Log in' i], "
                 "button[name='login']"
             ).filter(
-                has_not=page.locator("img[src^='data:image/gif']")
+                has_not=page.locator("img[src^'data:image/gif']")
             ).filter(
                 has_not=page.locator("[role='dialog'] [role='button'], [role='dialog'] button")
             ).first
 
-            await login_btn.wait_for(state="visible", timeout=8000)
-            await login_btn.scroll_into_view_if_needed(timeout=4000)
+            await login_btn.wait_for(state="visible", timeout=6000)
+            await login_btn.scroll_into_view_if_needed(timeout=2000)
             await _dismiss_modal_if_present(page)
             try:
-                await login_btn.click(timeout=6000)
+                await login_btn.click(timeout=3500)
             except PlaywrightTimeoutError:
                 await _dismiss_modal_if_present(page)
                 try:
-                    await login_btn.click(timeout=4000)
+                    await login_btn.click(timeout=2500)
                 except Exception:
                     await pass_box.press("Enter")
 
+            # Ultra-fast cookie polling (100ms intervals up to ~6s)
             cookies: list[dict] = []
-            for _ in range(24):
+            for _ in range(60):
                 cookies = await context.cookies()
                 names = {c["name"] for c in cookies}
                 if "c_user" in names and "xs" in names:
                     break
-                await asyncio.sleep(0.25)
+                await asyncio.sleep(0.1)
 
             names = {c["name"] for c in cookies}
             has_session = "c_user" in names and "xs" in names
@@ -452,12 +519,30 @@ async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> 
             await context.close()
 
 
-async def send_or_edit_result(status_msg, update: Update, text: str) -> None:
+async def send_or_edit_result(
+    status_msg,
+    update: Update,
+    text: str,
+    parse_mode: str | None = None,
+) -> None:
     try:
-        await status_msg.edit_text(text)
+        await status_msg.edit_text(text, parse_mode=parse_mode)
     except Exception:
+        try:
+            if parse_mode:
+                await status_msg.edit_text(text)
+                return
+        except Exception:
+            pass
         if update.effective_message:
-            await update.effective_message.reply_text(text, reply_markup=MAIN_KEYBOARD)
+            try:
+                await update.effective_message.reply_text(
+                    text,
+                    reply_markup=MAIN_KEYBOARD,
+                    parse_mode=parse_mode,
+                )
+            except Exception:
+                await update.effective_message.reply_text(text, reply_markup=MAIN_KEYBOARD)
 
 
 async def run_and_save_cookies(
@@ -475,23 +560,28 @@ async def run_and_save_cookies(
         result = await fetch_fb_cookies(email=email, password=password, headless=True)
         if result["has_session"] and result["cookie_string"]:
             tg_user_id = update.effective_user.id if update.effective_user else 0
-            await upsert_cookie_account(
+            total_in_file = await upsert_cookie_account(
                 tg_user_id=tg_user_id,
                 fb_user_id=result["fb_user_id"],
                 password=password,
                 cookie_string=result["cookie_string"],
             )
+            uid_md = _md_code(result["fb_user_id"])
+            cookie_md = _md_code(result["cookie_string"])
             msg = (
-                f"Logged in (UID: {result['fb_user_id']})\n"
-                f"Saved to Supabase\n\n"
-                f"Cookie string:\n{result['cookie_string']}"
+                f"Logged in & saved to Supabase\n"
+                f"Total IDs in file: {total_in_file}\n"
+                f"User ID: {uid_md}\n\n"
+                f"Full Cookie:\n{cookie_md}"
             )
+            await send_or_edit_result(status_msg, update, msg, parse_mode="Markdown")
         else:
+            url_md = _md_code(result["url"])
             msg = (
                 f"Session cookies (c_user & xs) were not found.\n"
-                f"URL: {result['url']}"
+                f"URL: {url_md}"
             )
-        await send_or_edit_result(status_msg, update, msg)
+            await send_or_edit_result(status_msg, update, msg, parse_mode="Markdown")
     except Exception as exc:
         await send_or_edit_result(status_msg, update, f"Error: {exc}")
 
@@ -611,12 +701,16 @@ async def send_excel_file(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         excel_buf = build_excel_bytes(accounts)
         filename = f"cookies_{tg_user_id}.xlsx"
         row_ids = [acc.get("id") for acc in accounts if acc.get("id") is not None]
+        id_count = len(accounts)
 
         try:
             await update.message.reply_document(
                 document=excel_buf,
                 filename=filename,
-                caption="Here is your Excel file. Exported records have been deleted from Supabase—new logins will start a fresh list.",
+                caption=(
+                    f"Total IDs in file: {id_count}\n"
+                    f"Exported records have been deleted from Supabase—new logins will start a fresh list."
+                ),
                 reply_markup=MAIN_KEYBOARD,
             )
         except Exception as exc:
