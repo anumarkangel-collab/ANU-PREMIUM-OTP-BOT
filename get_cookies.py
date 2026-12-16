@@ -1175,8 +1175,29 @@ async def submit_otp_and_finish_login(tg_user_id: int, otp_code: str) -> dict[st
 
     try:
         await _dismiss_modal_if_present(page)
+
+        # Handle intermediate "Get started on Facebook with a Meta Account" screen if present
+        for _ in range(3):
+            get_started_btn = page.locator(
+                "button:has-text('Get started'), "
+                "div[role='button']:has-text('Get started'), "
+                "a:has-text('Get started')"
+            ).first
+            try:
+                if await get_started_btn.count() > 0 and await get_started_btn.is_visible(timeout=500):
+                    await get_started_btn.click(timeout=2500)
+                    await asyncio.sleep(1.0)
+                    session_after_gs = await _poll_session_cookies(context, page, phone, max_checks=15)
+                    if session_after_gs.get("has_session"):
+                        _pending_signup_sessions.pop(tg_user_id, None)
+                        return session_after_gs
+                else:
+                    break
+            except Exception:
+                break
+
         otp_box = None
-        for _ in range(12):
+        for _ in range(16):
             otp_box = await _find_visible_otp_input(page)
             if otp_box is not None:
                 break
