@@ -34,8 +34,8 @@ MAX_CONCURRENT_LOGINS = int(os.getenv("MAX_CONCURRENT_LOGINS", "2"))
 BTN_GET_KEYBOARD = "Get Cookie 🥘"
 BTN_GET_FILE = "Get File 💾"
 BTN_SAVE_PASSWORD = "Save Password 🔑"
-BTN_USE_SAVED_PW = "Use Saved Password ❌"
-BTN_CLEAR_PW = "Clear Saved Password"
+BTN_USE_SAVED_PW = "Use Saved Password"
+BTN_CLEAR_PW = "Clear Saved Password ❌"
 
 BTN_PLATFORM_FB = "FB 🟦"
 BTN_PLATFORM_IG = "IG 🟥"
@@ -866,12 +866,13 @@ async def begin_cookie_flow(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 async def receive_platform(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if not update.message or not update.message.text:
         return ASK_PLATFORM
-    choice = update.message.text.strip().upper()
-    if choice == BTN_CANCEL.upper():
+    raw = update.message.text.strip()
+    choice = raw.upper()
+    if choice == BTN_CANCEL.upper() or "CANCEL" in choice:
         return await cancel_command(update, context)
-    if choice in {"FB", "FACEBOOK"}:
+    if choice in {"FB", "FACEBOOK"} or choice.startswith("FB ") or "FACEBOOK" in choice:
         context.user_data["pending_platform"] = "fb"
-    elif choice in {"IG", "INSTAGRAM"}:
+    elif choice in {"IG", "INSTAGRAM"} or choice.startswith("IG ") or "INSTAGRAM" in choice:
         context.user_data["pending_platform"] = "ig"
     else:
         await update.message.reply_text(
