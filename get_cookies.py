@@ -31,11 +31,15 @@ KEEP_ALIVE_HOST = os.getenv("KEEP_ALIVE_HOST", "0.0.0.0").strip()
 KEEP_ALIVE_PORT = int(os.getenv("PORT", os.getenv("KEEP_ALIVE_PORT", "8080")))
 MAX_CONCURRENT_LOGINS = int(os.getenv("MAX_CONCURRENT_LOGINS", "2"))
 
-BTN_GET_KEYBOARD = "Get Cooki 🥘"
+BTN_GET_KEYBOARD = "Get Cookie 🥘"
 BTN_GET_FILE = "Get File 💾"
 BTN_SAVE_PASSWORD = "Save Password 🔑"
-BTN_USE_SAVED_PW = "Use Saved Password"
-BTN_CLEAR_PW = "Clear Saved Password ❌"
+BTN_USE_SAVED_PW = "Use Saved Password ❌"
+BTN_CLEAR_PW = "Clear Saved Password"
+
+BTN_PLATFORM_FB = "FB 🟦"
+BTN_PLATFORM_IG = "IG 🟥"
+BTN_CANCEL = "Cancel"
 
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
     [
@@ -45,7 +49,16 @@ MAIN_KEYBOARD = ReplyKeyboardMarkup(
     resize_keyboard=True,
 )
 
-ASK_LOGIN, ASK_PASSWORD, ASK_NEW_SAVED_PW = range(3)
+PLATFORM_KEYBOARD = ReplyKeyboardMarkup(
+    [
+        [BTN_PLATFORM_FB, BTN_PLATFORM_IG],
+        [BTN_CANCEL],
+    ],
+    resize_keyboard=True,
+    one_time_keyboard=True,
+)
+
+ASK_PLATFORM, ASK_LOGIN, ASK_PASSWORD, ASK_NEW_SAVED_PW = range(4)
 
 MOBILE_UA = (
     "Mozilla/5.0 (Linux; Android 14; SM-A165F) "
@@ -218,22 +231,34 @@ async def upsert_cookie_account(
     fb_user_id: str,
     password: str,
     cookie_string: str,
+    platform: str = "fb",
 ) -> int:
     _ensure_supabase_configured()
-    url = f"{SUPABASE_URL}/rest/v1/cookie_accounts?on_conflict=tg_user_id,fb_user_id"
+    platform_norm = (platform or "fb").strip().lower()
+    client = get_http_client()
     payload = {
         "tg_user_id": tg_user_id,
         "fb_user_id": fb_user_id,
         "password": password,
         "cookie_string": cookie_string,
+        "platform": platform_norm,
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
-    client = get_http_client()
+    url = f"{SUPABASE_URL}/rest/v1/cookie_accounts?on_conflict=tg_user_id,platform,fb_user_id"
     resp = await client.post(
         url,
         headers=_supabase_headers("resolution=merge-duplicates,return=minimal"),
         json=payload,
     )
+    if resp.status_code >= 400:
+        # Fallback for legacy schemas without platform composite conflict key
+        legacy_payload = {k: v for k, v in payload.items() if k != "platform"}
+        legacy_url = f"{SUPABASE_URL}/rest/v1/cookie_accounts?on_conflict=tg_user_id,fb_user_id"
+        resp = await client.post(
+            legacy_url,
+            headers=_supabase_headers("resolution=merge-duplicates,return=minimal"),
+            json=legacy_payload,
+        )
     resp.raise_for_status()
 
     count_url = f"{SUPABASE_URL}/rest/v1/cookie_accounts"
@@ -261,14 +286,26 @@ async def list_cookie_accounts(tg_user_id: int) -> list[dict[str, Any]]:
     url = f"{SUPABASE_URL}/rest/v1/cookie_accounts"
     params = {
         "tg_user_id": f"eq.{tg_user_id}",
-        "select": "id,fb_user_id,password,cookie_string,updated_at",
+        "select": "id,platform,fb_user_id,password,cookie_string,updated_at",
         "order": "id.asc",
     }
     client = get_http_client()
     resp = await client.get(url, headers=_supabase_headers(), params=params)
+    if resp.status_code >= 400:
+        legacy_params = {
+            "tg_user_id": f"eq.{tg_user_id}",
+            "select": "id,fb_user_id,password,cookie_string,updated_at",
+            "order": "id.asc",
+        }
+        resp = await client.get(url, headers=_supabase_headers(), params=legacy_params)
     resp.raise_for_status()
     data = resp.json()
-    return data if isinstance(data, list) else []
+    if not isinstance(data, list):
+        return []
+    for row in data:
+        if not row.get("platform"):
+            row["platform"] = "fb"
+    return data
 
 
 async def count_cookie_accounts(tg_user_id: int) -> int:
@@ -311,22 +348,30 @@ async def delete_cookie_accounts(tg_user_id: int, row_ids: list[Any] | None = No
     resp.raise_for_status()
 
 
-def build_excel_bytes(accounts: list[dict[str, Any]]) -> BytesIO:
-    wb = Workbook()
-    ws = wb.active
-    ws.title = "FB Cookies"
+def _populate_cookie_sheet(ws, rows: list[dict[str, Any]]) -> None:
     ws.append(["User ID", "Password", "Full Cookies"])
-
-    for acc in accounts:
+    for acc in rows:
         ws.append([
             str(acc.get("fb_user_id") or ""),
             str(acc.get("password") or ""),
             str(acc.get("cookie_string") or ""),
         ])
-
     ws.column_dimensions["A"].width = 22
     ws.column_dimensions["B"].width = 24
     ws.column_dimensions["C"].width = 85
+
+
+def build_excel_bytes(accounts: list[dict[str, Any]]) -> BytesIO:
+    fb_rows = [a for a in accounts if (a.get("platform") or "fb").lower() != "ig"]
+    ig_rows = [a for a in accounts if (a.get("platform") or "fb").lower() == "ig"]
+
+    wb = Workbook()
+    ws_fb = wb.active
+    ws_fb.title = "FB Cookies"
+    _populate_cookie_sheet(ws_fb, fb_rows)
+
+    ws_ig = wb.create_sheet(title="IG Cookies")
+    _populate_cookie_sheet(ws_ig, ig_rows)
 
     buf = BytesIO()
     wb.save(buf)
@@ -593,6 +638,125 @@ async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> 
             cleanup_chromium_temp_dirs()
 
 
+def format_ig_cookie_string(cookies: list[dict]) -> str:
+    cookie_map = {c["name"]: c["value"] for c in cookies if c.get("name")}
+    order = ["mid", "ig_did", "csrftoken", "ds_user_id", "sessionid", "rur"]
+    ordered_keys = [k for k in order if k in cookie_map] + [
+        k for k in cookie_map if k not in order
+    ]
+    return "; ".join(f"{k}={cookie_map[k]}" for k in ordered_keys)
+
+
+def extract_ig_user_id(cookies: list[dict], fallback_login: str) -> str:
+    for c in cookies:
+        if c.get("name") == "ds_user_id" and str(c.get("value", "")).strip():
+            return str(c["value"]).strip()
+    digits = "".join(ch for ch in fallback_login if ch.isdigit())
+    return digits if digits else fallback_login.strip()
+
+
+async def fetch_ig_cookies(username: str, password: str, headless: bool = True) -> dict:
+    async with _login_semaphore:
+        browser = await get_shared_browser(headless=headless)
+        context = await browser.new_context(
+            user_agent=MOBILE_UA,
+            viewport={"width": 384, "height": 832},
+            device_scale_factor=2.8125,
+            is_mobile=True,
+            has_touch=True,
+            locale="en-US",
+            service_workers="block",
+        )
+
+        blocked_substrings = (
+            "google-analytics",
+            "googletagmanager",
+            "doubleclick",
+            "fbevents",
+            "pixel",
+            "analytics",
+            "logging",
+            "/tr/",
+            "/gen_204",
+        )
+
+        async def route_handler(route):
+            req = route.request
+            if req.resource_type in {"image", "media", "font", "stylesheet"}:
+                await route.abort()
+                return
+            url_lower = req.url.lower()
+            if any(b in url_lower for b in blocked_substrings):
+                await route.abort()
+                return
+            await route.continue_()
+
+        await context.route("**/*", route_handler)
+        page = await context.new_page()
+        page.set_default_timeout(6000)
+
+        try:
+            await page.goto("https://www.instagram.com/accounts/login/", wait_until="domcontentloaded", timeout=15000)
+
+            cookie_btns = page.locator(
+                "button:has-text('Allow all cookies'), "
+                "button:has-text('Accept All'), "
+                "button:has-text('Decline optional cookies')"
+            ).first
+            try:
+                if await cookie_btns.is_visible(timeout=600):
+                    await cookie_btns.click(timeout=1200)
+            except PlaywrightTimeoutError:
+                pass
+
+            user_box = page.locator(
+                "input[name='username'], input[aria-label*='username' i], input[aria-label*='phone' i]"
+            ).first
+            pass_box = page.locator(
+                "input[name='password'], input[type='password']"
+            ).first
+
+            await user_box.wait_for(state="visible", timeout=8000)
+            await user_box.fill(username)
+            await pass_box.fill(password)
+
+            submit_btn = page.locator(
+                "button[type='submit'], button:has-text('Log in')"
+            ).first
+            try:
+                await submit_btn.click(timeout=3500)
+            except Exception:
+                await pass_box.press("Enter")
+
+            cookies: list[dict] = []
+            for _ in range(80):
+                cookies = await context.cookies()
+                names = {c["name"] for c in cookies}
+                if "sessionid" in names:
+                    break
+                cur_url = (page.url or "").lower()
+                if "challenge" in cur_url or "two_factor" in cur_url or "checkpoint" in cur_url:
+                    break
+                await asyncio.sleep(0.15)
+
+            names = {c["name"] for c in cookies}
+            has_session = "sessionid" in names
+            return {
+                "url": page.url,
+                "has_session": has_session,
+                "fb_user_id": extract_ig_user_id(cookies, username),
+                "cookie_string": format_ig_cookie_string(cookies) if has_session else "",
+            }
+        finally:
+            await clear_chromium_context_data(context, page)
+            try:
+                await page.close()
+            except Exception:
+                pass
+            await context.close()
+            cleanup_chromium_temp_dirs()
+
+
 async def send_or_edit_result(
     status_msg,
     update: Update,
@@ -624,14 +788,23 @@ async def run_and_save_cookies(
     context: ContextTypes.DEFAULT_TYPE,
     email: str,
     password: str,
+    platform: str = "fb",
 ) -> None:
+    platform_norm = (platform or "fb").strip().lower()
+    label = "IG" if platform_norm == "ig" else "FB"
     status_msg = await update.effective_message.reply_text(
-        "Logging in and extracting cookies...",
+        f"Logging in ({label}) and extracting cookies...",
         reply_markup=MAIN_KEYBOARD,
     )
 
     try:
-        result = await fetch_fb_cookies(email=email, password=password, headless=True)
+        if platform_norm == "ig":
+            result = await fetch_ig_cookies(username=email, password=password, headless=True)
+            missing_msg = "Session cookie (sessionid) was not found."
+        else:
+            result = await fetch_fb_cookies(email=email, password=password, headless=True)
+            missing_msg = "Session cookies (c_user & xs) were not found."
+
         if result["has_session"] and result["cookie_string"]:
             tg_user_id = update.effective_user.id if update.effective_user else 0
             total_in_file = await upsert_cookie_account(
@@ -639,11 +812,12 @@ async def run_and_save_cookies(
                 fb_user_id=result["fb_user_id"],
                 password=password,
                 cookie_string=result["cookie_string"],
+                platform=platform_norm,
             )
             uid_md = _md_code(result["fb_user_id"])
             cookie_md = _md_code(result["cookie_string"])
             msg = (
-                f"Logged in & saved to Supabase\n"
+                f"Logged in ({label}) & saved to Supabase\n"
                 f"Total IDs in file: {total_in_file}\n"
                 f"User ID: {uid_md}\n\n"
                 f"Full Cookie:\n{cookie_md}"
@@ -651,10 +825,7 @@ async def run_and_save_cookies(
             await send_or_edit_result(status_msg, update, msg, parse_mode="Markdown")
         else:
             url_md = _md_code(result["url"])
-            msg = (
-                f"Session cookies (c_user & xs) were not found.\n"
-                f"URL: {url_md}"
-            )
+            msg = f"{missing_msg}\nURL: {url_md}"
             await send_or_edit_result(status_msg, update, msg, parse_mode="Markdown")
     except Exception as exc:
         await send_or_edit_result(status_msg, update, f"Error: {exc}")
@@ -684,10 +855,37 @@ async def begin_cookie_flow(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if not update.message:
         return ConversationHandler.END
     context.user_data.pop("pending_login", None)
+    context.user_data.pop("pending_platform", None)
     await update.message.reply_text(
-        "Enter your Phone number / Email / UID:",
-        reply_markup=MAIN_KEYBOARD,
+        "Choose platform:",
+        reply_markup=PLATFORM_KEYBOARD,
     )
+    return ASK_PLATFORM
+
+
+async def receive_platform(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    if not update.message or not update.message.text:
+        return ASK_PLATFORM
+    choice = update.message.text.strip().upper()
+    if choice == BTN_CANCEL.upper():
+        return await cancel_command(update, context)
+    if choice in {"FB", "FACEBOOK"}:
+        context.user_data["pending_platform"] = "fb"
+    elif choice in {"IG", "INSTAGRAM"}:
+        context.user_data["pending_platform"] = "ig"
+    else:
+        await update.message.reply_text(
+            "Tap FB or IG:",
+            reply_markup=PLATFORM_KEYBOARD,
+        )
+        return ASK_PLATFORM
+
+    prompt = (
+        "Enter your IG username / email / phone:"
+        if context.user_data["pending_platform"] == "ig"
+        else "Enter your Phone number / Email / UID:"
+    )
+    await update.message.reply_text(prompt, reply_markup=MAIN_KEYBOARD)
     return ASK_LOGIN
 
 
@@ -820,7 +1018,8 @@ async def receive_login(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         return ConversationHandler.END
 
     if saved_pw:
-        asyncio.create_task(run_and_save_cookies(update, context, email=text, password=saved_pw))
+        platform = context.user_data.pop("pending_platform", "fb")
+        asyncio.create_task(run_and_save_cookies(update, context, email=text, password=saved_pw, platform=platform))
         return ConversationHandler.END
 
     context.user_data["pending_login"] = text
@@ -861,7 +1060,8 @@ async def receive_password(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     else:
         password = raw_input
 
-    asyncio.create_task(run_and_save_cookies(update, context, email=email, password=password))
+    platform = context.user_data.pop("pending_platform", "fb")
+    asyncio.create_task(run_and_save_cookies(update, context, email=email, password=password, platform=platform))
     return ConversationHandler.END
 
 
@@ -885,7 +1085,23 @@ async def fbcookie_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     email = context.args[0].strip()
     password = " ".join(context.args[1:]).strip()
-    asyncio.create_task(run_and_save_cookies(update, context, email=email, password=password))
+    platform = context.user_data.pop("pending_platform", "fb")
+    asyncio.create_task(run_and_save_cookies(update, context, email=email, password=password, platform=platform))
+
+
+async def igcookie_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not context.args or len(context.args) < 2:
+        await update.message.reply_text(
+            "Usage: /igcookie <username_or_email_or_phone> <password>",
+            reply_markup=MAIN_KEYBOARD,
+        )
+        return
+
+    username = context.args[0].strip()
+    password = " ".join(context.args[1:]).strip()
+    asyncio.create_task(
+        run_and_save_cookies(update, context, email=username, password=password, platform="ig")
+    )
 
 
 async def post_init(app: Application) -> None:
@@ -914,6 +1130,7 @@ def main() -> None:
             MessageHandler(filters.TEXT & filters.Regex(f"^{BTN_SAVE_PASSWORD}$"), begin_save_password_flow),
         ],
         states={
+            ASK_PLATFORM: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_platform)],
             ASK_LOGIN: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_login)],
             ASK_PASSWORD: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_password)],
             ASK_NEW_SAVED_PW: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_new_saved_password)],
@@ -931,6 +1148,7 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.TEXT & filters.Regex(f"^{BTN_GET_FILE}$"), send_excel_file))
     app.add_handler(MessageHandler(filters.TEXT & filters.Regex(f"^{BTN_CLEAR_PW}$"), clear_saved_password))
     app.add_handler(CommandHandler("fbcookie", fbcookie_command))
+    app.add_handler(CommandHandler("igcookie", igcookie_command))
     app.run_polling(drop_pending_updates=True)
 
 
