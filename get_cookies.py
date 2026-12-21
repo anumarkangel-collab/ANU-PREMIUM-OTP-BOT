@@ -1,8 +1,10 @@
-import asyncio
+ñimport asyncio
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import os
+import tempfile
+import shutil
 import threading
 from typing import Any
 import httpx
@@ -27,7 +29,7 @@ SUPABASE_KEY = os.getenv(
 ).strip()
 KEEP_ALIVE_HOST = os.getenv("KEEP_ALIVE_HOST", "0.0.0.0").strip()
 KEEP_ALIVE_PORT = int(os.getenv("PORT", os.getenv("KEEP_ALIVE_PORT", "8080")))
-MAX_CONCURRENT_LOGINS = int(os.getenv("MAX_CONCURRENT_LOGINS", "6"))
+MAX_CONCURRENT_LOGINS = int(os.getenv("MAX_CONCURRENT_LOGINS", "2"))
 
 BTN_GET_KEYBOARD = "Get Keyboard"
 BTN_GET_FILE = "Get File"
@@ -196,18 +198,16 @@ async def get_saved_password(tg_user_id: int) -> str:
 
 async def set_saved_password(tg_user_id: int, password: str | None) -> None:
     _ensure_supabase_configured()
-    await ensure_user_row(tg_user_id)
-    url = f"{SUPABASE_URL}/rest/v1/cookie_users"
-    params = {"tg_user_id": f"eq.{tg_user_id}"}
+    url = f"{SUPABASE_URL}/rest/v1/cookie_users?on_conflict=tg_user_id"
     payload = {
+        "tg_user_id": tg_user_id,
         "saved_password": password,
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
     client = get_http_client()
-    resp = await client.patch(
+    resp = await client.post(
         url,
-        headers=_supabase_headers("return=minimal"),
-        params=params,
+        headers=_supabase_headers("resolution=merge-duplicates,return=minimal"),
         json=payload,
     )
     resp.raise_for_status()
@@ -220,7 +220,6 @@ async def upsert_cookie_account(
     cookie_string: str,
 ) -> int:
     _ensure_supabase_configured()
-    await ensure_user_row(tg_user_id)
     url = f"{SUPABASE_URL}/rest/v1/cookie_accounts?on_conflict=tg_user_id,fb_user_id"
     payload = {
         "tg_user_id": tg_user_id,
@@ -404,6 +403,75 @@ async def _dismiss_modal_if_present(page, timeout_ms: int = 800) -> None:
                 pass
 
 
+async def clear_chromium_context_data(context, page=None) -> None:
+    """Clear cookies, web storage, IndexedDB, cache, and CDP browsing data after extraction."""
+    try:
+        await context.clear_cookies()
+    except Exception:
+        pass
+    if page is not None:
+        try:
+            await page.evaluate(
+                """() => {
+                    try { localStorage.clear(); } catch (e) {}
+                    try { sessionStorage.clear(); } catch (e) {}
+                    try {
+                        if (window.indexedDB && indexedDB.databases) {
+                            indexedDB.databases().then(dbs => {
+                                (dbs || []).forEach(db => {
+                                    if (db && db.name) {
+                                        try { indexedDB.deleteDatabase(db.name); } catch (e) {}
+                                    }
+                                });
+                            });
+                        }
+                    } catch (e) {}
+                    try {
+                        if (window.caches && caches.keys) {
+                            caches.keys().then(keys => keys.forEach(k => caches.delete(k)));
+                        }
+                    } catch (e) {}
+                }"""
+            )
+        except Exception:
+            pass
+        try:
+            cdp = await context.new_cdp_session(page)
+            try:
+                await cdp.send("Network.clearBrowserCache")
+                await cdp.send("Network.clearBrowserCookies")
+                await cdp.send("Storage.clearDataForOrigin", {
+                    "origin": "*",
+                    "storageTypes": "all",
+                })
+            finally:
+                try:
+                    await cdp.detach()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+
+def cleanup_chromium_temp_dirs() -> None:
+    """Remove temporary Playwright/Chromium profile or cache directories safely."""
+    tmp_root = tempfile.gettempdir()
+    if not tmp_root or not os.path.isdir(tmp_root):
+        return
+    prefixes = ("playwright_chromiumdev_profile-", "chromium-", "ms-playwright-")
+    try:
+        for entry in os.listdir(tmp_root):
+            if entry.startswith(prefixes):
+                full_path = os.path.join(tmp_root, entry)
+                try:
+                    if os.path.isdir(full_path):
+                        shutil.rmtree(full_path, ignore_errors=True)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
 async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> dict:
     async with _login_semaphore:
         browser = await get_shared_browser(headless=headless)
@@ -502,6 +570,9 @@ async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> 
                 names = {c["name"] for c in cookies}
                 if "c_user" in names and "xs" in names:
                     break
+                cur_url = (page.url or "").lower()
+                if "/checkpoint" in cur_url or "login_error" in cur_url or "recover" in cur_url:
+                    break
                 await asyncio.sleep(0.1)
 
             names = {c["name"] for c in cookies}
@@ -513,7 +584,13 @@ async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> 
                 "cookie_string": format_cookie_string(cookies) if has_session else "",
             }
         finally:
+            await clear_chromium_context_data(context, page)
+            try:
+                await page.close()
+            except Exception:
+                pass
             await context.close()
+            cleanup_chromium_temp_dirs()
 
 
 async def send_or_edit_result(
@@ -695,7 +772,7 @@ async def send_excel_file(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             )
             return
 
-        excel_buf = build_excel_bytes(accounts)
+        excel_buf = await asyncio.to_thread(build_excel_bytes, accounts)
         filename = f"cookies_{tg_user_id}.xlsx"
         row_ids = [acc.get("id") for acc in accounts if acc.get("id") is not None]
         id_count = len(accounts)
@@ -857,7 +934,7 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.TEXT & filters.Regex(f"^{BTN_GET_FILE}$"), send_excel_file))
     app.add_handler(MessageHandler(filters.TEXT & filters.Regex(f"^{BTN_CLEAR_PW}$"), clear_saved_password))
     app.add_handler(CommandHandler("fbcookie", fbcookie_command))
-    app.run_polling()
+    app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
