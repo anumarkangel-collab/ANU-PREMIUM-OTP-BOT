@@ -31,11 +31,11 @@ KEEP_ALIVE_HOST = os.getenv("KEEP_ALIVE_HOST", "0.0.0.0").strip()
 KEEP_ALIVE_PORT = int(os.getenv("PORT", os.getenv("KEEP_ALIVE_PORT", "8080")))
 MAX_CONCURRENT_LOGINS = int(os.getenv("MAX_CONCURRENT_LOGINS", "2"))
 
-BTN_GET_KEYBOARD = "Get Keyboard"
-BTN_GET_FILE = "Get File"
-BTN_SAVE_PASSWORD = "Save Password"
+BTN_GET_KEYBOARD = "Get Cookie 🥘"
+BTN_GET_FILE = "Get File 📑"
+BTN_SAVE_PASSWORD = "Save Password 🔑"
 BTN_USE_SAVED_PW = "Use Saved Password"
-BTN_CLEAR_PW = "Clear Saved Password"
+BTN_CLEAR_PW = "Clear Saved Password ❌"
 
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
     [
