@@ -31,8 +31,8 @@ KEEP_ALIVE_HOST = os.getenv("KEEP_ALIVE_HOST", "0.0.0.0").strip()
 KEEP_ALIVE_PORT = int(os.getenv("PORT", os.getenv("KEEP_ALIVE_PORT", "8080")))
 MAX_CONCURRENT_LOGINS = int(os.getenv("MAX_CONCURRENT_LOGINS", "2"))
 
-BTN_GET_KEYBOARD = "Get Cookie 🥘"
-BTN_GET_FILE = "Get File 📑"
+BTN_GET_KEYBOARD = "Get Cooki 🥘"
+BTN_GET_FILE = "Get File 💾"
 BTN_SAVE_PASSWORD = "Save Password 🔑"
 BTN_USE_SAVED_PW = "Use Saved Password"
 BTN_CLEAR_PW = "Clear Saved Password ❌"
@@ -781,10 +781,7 @@ async def send_excel_file(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await update.message.reply_document(
                 document=excel_buf,
                 filename=filename,
-                caption=(
-                    f"Total IDs in file: {id_count}\n"
-                    f"Exported records have been deleted from Supabase—new logins will start a fresh list."
-                ),
+                caption=f"Total IDs in file: {id_count}",
                 reply_markup=MAIN_KEYBOARD,
             )
         except Exception as exc:
