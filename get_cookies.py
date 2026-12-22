@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import os
+import re
 import threading
 from typing import Any
 import httpx
@@ -39,9 +40,59 @@ MAIN_KEYBOARD = ReplyKeyboardMarkup(
     [
         [BTN_GET_KEYBOARD, BTN_GET_FILE],
         [BTN_SAVE_PASSWORD, BTN_CLEAR_PW],
+        [BTN_RETRY_FAILED],
     ],
     resize_keyboard=True,
 )
+
+BTN_MAIN_MENU = "Main Menu"
+BTN_DONE = "Done"
+MIN_BATCH_NUMBERS = 3
+MAX_BATCH_NUMBERS = 20
+BTN_RETRY_FAILED = "Retry Failed"
+
+COLLECT_KEYBOARD = ReplyKeyboardMarkup(
+    [
+        [BTN_MAIN_MENU, BTN_GET_FILE],
+        [BTN_SAVE_PASSWORD, BTN_CLEAR_PW],
+    ],
+    resize_keyboard=True,
+)
+
+
+def parse_phone_identifiers(raw_text: str) -> list[str]:
+    """Extract phone numbers / emails / UIDs from single, multi-line, or forwarded messages."""
+    items: list[str] = []
+    seen: set[str] = set()
+    ignore_prefixes = (
+        "title:", "note:", "notes:", "header:", "subject:", "forwarded",
+        "list:", "numbers:", "phones:", "accounts:", "fb:",
+    )
+    for line in (raw_text or "").splitlines():
+        cleaned = line.strip()
+        if not cleaned:
+            continue
+        low = cleaned.lower()
+        if any(low.startswith(p) for p in ignore_prefixes):
+            continue
+        cleaned = re.sub(r"^\s*(?:[-*•]+|\d+[.)])\s*", "", cleaned).strip()
+        if not cleaned:
+            continue
+        parts = re.split(r"[;,\s]+", cleaned)
+        for part in parts:
+            token = part.strip().strip("`").strip("()[]{}").strip()
+            if not token:
+                continue
+            is_email = "@" in token and "." in token
+            digits_only = re.sub(r"\D", "", token)
+            is_phone_or_uid = len(digits_only) >= 6 and re.fullmatch(r"[+\d\-().]+", token) is not None
+            if not (is_email or is_phone_or_uid):
+                continue
+            norm = digits_only if (is_phone_or_uid and not is_email) else token
+            if norm not in seen:
+                seen.add(norm)
+                items.append(token)
+    return items
 
 ASK_LOGIN, ASK_PASSWORD, ASK_NEW_SAVED_PW = range(3)
 
@@ -58,6 +109,7 @@ _playwright: Playwright | None = None
 _browser: Browser | None = None
 _browser_lock = asyncio.Lock()
 _login_semaphore = asyncio.Semaphore(MAX_CONCURRENT_LOGINS)
+_batch_semaphore = asyncio.Semaphore(int(os.getenv('MAX_BATCH_CONCURRENCY', '4')))
 _user_export_locks: dict[int, asyncio.Lock] = {}
 
 
@@ -547,10 +599,12 @@ async def run_and_save_cookies(
     context: ContextTypes.DEFAULT_TYPE,
     email: str,
     password: str,
-) -> None:
+    return_to_menu: bool = True,
+) -> bool:
+    markup = MAIN_KEYBOARD if return_to_menu else COLLECT_KEYBOARD
     status_msg = await update.effective_message.reply_text(
-        "Logging in and extracting cookies...",
-        reply_markup=MAIN_KEYBOARD,
+        f"Logging in and extracting cookies for {email}...",
+        reply_markup=markup,
     )
 
     try:
@@ -572,15 +626,89 @@ async def run_and_save_cookies(
                 f"Full Cookie:\n{cookie_md}"
             )
             await send_or_edit_result(status_msg, update, msg, parse_mode="Markdown")
+            return True
         else:
             url_md = _md_code(result["url"])
             msg = (
-                f"Session cookies (c_user & xs) were not found.\n"
+                f"Could not get cookie for: {email}\n"
                 f"URL: {url_md}"
             )
             await send_or_edit_result(status_msg, update, msg, parse_mode="Markdown")
+            return False
     except Exception as exc:
-        await send_or_edit_result(status_msg, update, f"Error: {exc}")
+        await send_or_edit_result(status_msg, update, f"Could not get cookie for: {email}\nError: {exc}")
+        return False
+
+
+async def run_bulk_cookies(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    identifiers: list[str],
+    password: str,
+) -> None:
+    if not update.effective_message:
+        return
+    total = len(identifiers)
+    await update.effective_message.reply_text(
+        f"Starting cookie extraction for {total} number(s)...",
+        reply_markup=MAIN_KEYBOARD,
+    )
+
+    failed: list[str] = []
+    succeeded = 0
+    lock = asyncio.Lock()
+
+    async def _one(ident: str) -> None:
+        nonlocal succeeded
+        async with _batch_semaphore:
+            ok = await run_and_save_cookies(update, context, email=ident, password=password, return_to_menu=False)
+            async with lock:
+                if ok:
+                    succeeded += 1
+                else:
+                    failed.append(ident)
+
+    await asyncio.gather(*(_one(i) for i in identifiers), return_exceptions=True)
+
+    context.user_data["last_failed_logins"] = list(dict.fromkeys(failed))
+    summary = [f"Done: {succeeded}/{total} saved to Supabase."]
+    if failed:
+        summary.append("Failed numbers (retry later):")
+        summary.extend(failed)
+        summary.append(f"Tap {BTN_RETRY_FAILED} to retry them.")
+    await update.effective_message.reply_text(
+        "\n".join(summary),
+        reply_markup=MAIN_KEYBOARD,
+    )
+
+
+async def retry_failed_numbers(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user:
+        return
+    failed_list: list[str] = context.user_data.get("last_failed_logins") or []
+    if not failed_list:
+        await update.message.reply_text(
+            "No failed numbers saved to retry.",
+            reply_markup=MAIN_KEYBOARD,
+        )
+        return
+    batch = list(dict.fromkeys(failed_list))[:MAX_BATCH_NUMBERS]
+    try:
+        saved_pw = await get_saved_password(update.effective_user.id)
+    except Exception as exc:
+        await update.message.reply_text(
+            f"Supabase lookup error: {exc}",
+            reply_markup=MAIN_KEYBOARD,
+        )
+        return
+    if saved_pw:
+        asyncio.create_task(run_bulk_cookies(update, context, identifiers=batch, password=saved_pw))
+        return
+    context.user_data["pending_login"] = "\n".join(batch)
+    await update.message.reply_text(
+        f"Retrying {len(batch)} failed number(s). Use /fbcookie or enter your Password via {BTN_GET_KEYBOARD} first.",
+        reply_markup=MAIN_KEYBOARD,
+    )
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -606,10 +734,12 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 async def begin_cookie_flow(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     if not update.message:
         return ConversationHandler.END
+    context.user_data["collected_logins"] = []
     context.user_data.pop("pending_login", None)
     await update.message.reply_text(
-        "Enter your Phone number / Email / UID:",
-        reply_markup=MAIN_KEYBOARD,
+        f"Send phone numbers (3–{MAX_BATCH_NUMBERS} at a time, one per line, or in multiple messages). "
+        f"When you are done, tap {BTN_MAIN_MENU} to run them.",
+        reply_markup=COLLECT_KEYBOARD,
     )
     return ASK_LOGIN
 
@@ -731,30 +861,58 @@ async def receive_login(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         return ASK_LOGIN
 
     text = update.message.text.strip()
-    if text == BTN_GET_KEYBOARD:
-        return await begin_cookie_flow(update, context)
-    if text == BTN_SAVE_PASSWORD:
-        return await begin_save_password_flow(update, context)
+    collected: list[str] = context.user_data.setdefault("collected_logins", [])
 
-    try:
-        saved_pw = await get_saved_password(update.effective_user.id)
-    except Exception as exc:
+    if text in {BTN_MAIN_MENU, BTN_DONE}:
+        if not collected:
+            await update.message.reply_text("Main menu.", reply_markup=MAIN_KEYBOARD)
+            return ConversationHandler.END
+        if len(collected) < MIN_BATCH_NUMBERS and not context.user_data.get("force_short_batch"):
+            context.user_data["force_short_batch"] = True
+            await update.message.reply_text(
+                f"Warning: only {len(collected)} number(s) queued (minimum recommended is {MIN_BATCH_NUMBERS}). "
+                f"Send more numbers, or tap {BTN_MAIN_MENU} again to run anyway.",
+                reply_markup=COLLECT_KEYBOARD,
+            )
+            return ASK_LOGIN
+        context.user_data.pop("force_short_batch", None)
+        batch = collected[:MAX_BATCH_NUMBERS]
+        context.user_data["collected_logins"] = []
+        try:
+            saved_pw = await get_saved_password(update.effective_user.id)
+        except Exception as exc:
+            await update.message.reply_text(f"Supabase lookup error: {exc}", reply_markup=MAIN_KEYBOARD)
+            return ConversationHandler.END
+        if saved_pw:
+            asyncio.create_task(run_bulk_cookies(update, context, identifiers=batch, password=saved_pw))
+            return ConversationHandler.END
+        context.user_data["pending_login"] = "\n".join(batch)
         await update.message.reply_text(
-            f"Supabase lookup error: {exc}",
+            f"Got {len(batch)} number(s). Now enter your Password:",
             reply_markup=MAIN_KEYBOARD,
         )
-        return ConversationHandler.END
+        return ASK_PASSWORD
 
-    if saved_pw:
-        asyncio.create_task(run_and_save_cookies(update, context, email=text, password=saved_pw))
-        return ConversationHandler.END
+    if text == BTN_GET_FILE:
+        await send_excel_file(update, context)
+        return ASK_LOGIN
+    if text == BTN_SAVE_PASSWORD:
+        return await begin_save_password_flow(update, context)
+    if text == BTN_CLEAR_PW:
+        await clear_saved_password(update, context)
+        return ASK_LOGIN
 
-    context.user_data["pending_login"] = text
+    context.user_data.pop("force_short_batch", None)
+    parsed = parse_phone_identifiers(text) or [text]
+    for item in parsed:
+        if item not in collected and len(collected) < MAX_BATCH_NUMBERS:
+            collected.append(item)
+
     await update.message.reply_text(
-        "Now enter your Password:",
-        reply_markup=MAIN_KEYBOARD,
+        f"Queued {len(collected)}/{MAX_BATCH_NUMBERS} number(s). Send more or tap {BTN_MAIN_MENU} to start.",
+        reply_markup=COLLECT_KEYBOARD,
     )
-    return ASK_PASSWORD
+    return ASK_LOGIN
 
 
 async def receive_password(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -787,7 +945,8 @@ async def receive_password(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     else:
         password = raw_input
 
-    asyncio.create_task(run_and_save_cookies(update, context, email=email, password=password))
+    batch = parse_phone_identifiers(email) or [email]
+    asyncio.create_task(run_bulk_cookies(update, context, identifiers=batch[:MAX_BATCH_NUMBERS], password=password))
     return ConversationHandler.END
 
 
@@ -856,6 +1015,7 @@ def main() -> None:
     app.add_handler(conv_handler)
     app.add_handler(MessageHandler(filters.TEXT & filters.Regex(f"^{BTN_GET_FILE}$"), send_excel_file))
     app.add_handler(MessageHandler(filters.TEXT & filters.Regex(f"^{BTN_CLEAR_PW}$"), clear_saved_password))
+    app.add_handler(MessageHandler(filters.TEXT & filters.Regex(f"^{BTN_RETRY_FAILED}$"), retry_failed_numbers))
     app.add_handler(CommandHandler("fbcookie", fbcookie_command))
     app.run_polling()
 
