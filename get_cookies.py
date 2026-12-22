@@ -868,17 +868,13 @@ async def receive_login(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         if not collected:
             await update.message.reply_text("Main menu.", reply_markup=MAIN_KEYBOARD)
             return ConversationHandler.END
-        if len(collected) < MIN_BATCH_NUMBERS and not context.user_data.get("force_short_batch"):
-            context.user_data["force_short_batch"] = True
-            await update.message.reply_text(
-                f"Warning: only {len(collected)} number(s) queued (minimum recommended is {MIN_BATCH_NUMBERS}). "
-                f"Send more numbers, or tap {BTN_MAIN_MENU} again to run anyway.",
-                reply_markup=COLLECT_KEYBOARD,
-            )
-            return ASK_LOGIN
-        context.user_data.pop("force_short_batch", None)
         batch = collected[:MAX_BATCH_NUMBERS]
-        context.user_data["collected_logins"] = []
+        if len(batch) < MIN_BATCH_NUMBERS:
+            await update.message.reply_text(
+                f"Note: running with {len(batch)} number(s) (recommended minimum is {MIN_BATCH_NUMBERS}).",
+                reply_markup=MAIN_KEYBOARD,
+            )
+            context.user_data["collected_logins"] = []
         try:
             saved_pw = await get_saved_password(update.effective_user.id)
         except Exception as exc:
@@ -903,7 +899,6 @@ async def receive_login(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         await clear_saved_password(update, context)
         return ASK_LOGIN
 
-    context.user_data.pop("force_short_batch", None)
     parsed = parse_phone_identifiers(text) or [text]
     for item in parsed:
         if item not in collected and len(collected) < MAX_BATCH_NUMBERS:
