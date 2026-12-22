@@ -832,6 +832,23 @@ async def send_or_edit_result(
                 await update.effective_message.reply_text(text, reply_markup=MAIN_KEYBOARD)
 
 
+def _classify_failure_reason(url_or_err: str) -> str:
+    low = (url_or_err or "").lower()
+    if not low:
+        return "no_response"
+    if "checkpoint" in low or "two_factor" in low or "challenge" in low:
+        return "checkpoint/2fa"
+    if "recover" in low or "identify" in low:
+        return "account_recovery"
+    if "login_error" in low or "error" in low:
+        return "login_error"
+    if "timeout" in low or "timed out" in low:
+        return "timeout"
+    if "net::" in low or "err_" in low or "connection" in low:
+        return "network_error"
+    return "no_session_cookie"
+
+
 async def _process_single_identifier(
     update: Update,
     email: str,
@@ -898,10 +915,19 @@ async def _process_single_identifier(
     except Exception:
         failed_list = None
     _ = failed_list, context_failed_list
+    reason = _classify_failure_reason(str(last_result.get("url") or ""))
+    uid_line = f"\nDetected UID: {_md_code(found_uid_early)}" if found_uid_early else ""
+    url_val = str(last_result.get("url") or "").strip()
+    url_line = f"\nFinal URL/Detail: {_md_code(url_val[:180])}" if url_val else ""
     await send_or_edit_result(
         status_msg,
         update,
-        f"We could not find cookie for this phone number ({email}), please retry after a while.",
+        (
+            f"We could not find cookie for this phone number ({email}), please retry after a while.\n"
+            f"Reason: `{reason}` (attempts: {MAX_LOGIN_ATTEMPTS})"
+            f"{uid_line}{url_line}"
+        ),
+        parse_mode="Markdown",
     )
 
 
