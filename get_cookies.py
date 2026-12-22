@@ -36,6 +36,12 @@ BTN_SAVE_PASSWORD = "Save Password"
 BTN_USE_SAVED_PW = "Use Saved Password"
 BTN_CLEAR_PW = "Clear Saved Password"
 
+BTN_MAIN_MENU = "Main Menu"
+BTN_DONE = "Done"
+BTN_RETRY_FAILED = "Retry Failed"
+MIN_BATCH_NUMBERS = 3
+MAX_BATCH_NUMBERS = 20
+
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
     [
         [BTN_GET_KEYBOARD, BTN_GET_FILE],
@@ -45,11 +51,6 @@ MAIN_KEYBOARD = ReplyKeyboardMarkup(
     resize_keyboard=True,
 )
 
-BTN_MAIN_MENU = "Main Menu"
-BTN_DONE = "Done"
-MIN_BATCH_NUMBERS = 3
-MAX_BATCH_NUMBERS = 20
-BTN_RETRY_FAILED = "Retry Failed"
 
 COLLECT_KEYBOARD = ReplyKeyboardMarkup(
     [
