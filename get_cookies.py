@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import os
+import uuid
 import re
 import tempfile
 import shutil
@@ -30,7 +31,11 @@ SUPABASE_KEY = os.getenv(
 ).strip()
 KEEP_ALIVE_HOST = os.getenv("KEEP_ALIVE_HOST", "0.0.0.0").strip()
 KEEP_ALIVE_PORT = int(os.getenv("PORT", os.getenv("KEEP_ALIVE_PORT", "8080")))
-MAX_CONCURRENT_LOGINS = int(os.getenv("MAX_CONCURRENT_LOGINS", "2"))
+MAX_CONCURRENT_LOGINS = int(os.getenv("MAX_CONCURRENT_LOGINS", "6"))
+MAX_BATCH_CONCURRENCY = int(os.getenv("MAX_BATCH_CONCURRENCY", "4"))
+PROXY_SERVER = os.getenv("PROXY_SERVER", "").strip()
+PROXY_USERNAME = os.getenv("PROXY_USERNAME", "").strip()
+PROXY_PASSWORD = os.getenv("PROXY_PASSWORD", "").strip()
 
 BTN_GET_KEYBOARD = "Get Keyboard"
 BTN_GET_FILE = "Get File"
@@ -43,7 +48,7 @@ BTN_PLATFORM_IG = "IG"
 BTN_MAIN_MENU = "Main Menu"
 BTN_SWITCH_PLATFORM = "Switch Platform"
 BTN_CANCEL = "Cancel"
-MAX_LOGIN_ATTEMPTS = int(os.getenv("MAX_LOGIN_ATTEMPTS", "4"))
+MAX_LOGIN_ATTEMPTS = int(os.getenv("MAX_LOGIN_ATTEMPTS", "2"))
 
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
     [
@@ -123,6 +128,17 @@ def parse_login_identifiers(raw_text: str) -> list[str]:
                 seen.add(norm)
                 items.append(token)
     return items
+
+
+def _build_proxy_config() -> dict[str, str] | None:
+    if not PROXY_SERVER:
+        return None
+    cfg: dict[str, str] = {"server": PROXY_SERVER}
+    if PROXY_USERNAME:
+        cfg["username"] = PROXY_USERNAME
+    if PROXY_PASSWORD:
+        cfg["password"] = PROXY_PASSWORD
+    return cfg
 
 
 def _get_user_export_lock(tg_user_id: int) -> asyncio.Lock:
@@ -547,28 +563,21 @@ async def clear_chromium_context_data(context, page=None) -> None:
             pass
 
 
-def cleanup_chromium_temp_dirs() -> None:
-    """Remove temporary Playwright/Chromium profile or cache directories safely."""
-    tmp_root = tempfile.gettempdir()
-    if not tmp_root or not os.path.isdir(tmp_root):
-        return
-    prefixes = ("playwright_chromiumdev_profile-", "chromium-", "ms-playwright-")
-    try:
-        for entry in os.listdir(tmp_root):
-            if entry.startswith(prefixes):
-                full_path = os.path.join(tmp_root, entry)
-                try:
-                    if os.path.isdir(full_path):
-                        shutil.rmtree(full_path, ignore_errors=True)
-                except Exception:
-                    pass
-    except Exception:
-        pass
+def cleanup_chromium_temp_dirs(profile_dir: str | None = None) -> None:
+    """Remove only the specific task's temporary Chromium directory (safe under concurrency)."""
+    if profile_dir and os.path.isdir(profile_dir):
+        try:
+            shutil.rmtree(profile_dir, ignore_errors=True)
+        except Exception:
+            pass
 
 
 async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> dict:
+    task_tmp = os.path.join(tempfile.gettempdir(), f"fb_ctx_{uuid.uuid4().hex}")
+    os.makedirs(task_tmp, exist_ok=True)
     async with _login_semaphore:
         browser = await get_shared_browser(headless=headless)
+        proxy_cfg = _build_proxy_config()
         context = await browser.new_context(
             user_agent=MOBILE_UA,
             viewport={"width": 384, "height": 832},
@@ -577,6 +586,7 @@ async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> 
             has_touch=True,
             locale="en-US",
             service_workers="block",
+            proxy=proxy_cfg,
         )
 
         blocked_substrings = (
@@ -659,7 +669,7 @@ async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> 
                     await pass_box.press("Enter")
 
             cookies: list[dict] = []
-            for _ in range(60):
+            for _ in range(45):
                 cookies = await context.cookies()
                 names = {c["name"] for c in cookies}
                 if "c_user" in names and "xs" in names:
@@ -667,13 +677,25 @@ async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> 
                 cur_url = (page.url or "").lower()
                 if "/checkpoint" in cur_url or "login_error" in cur_url or "recover" in cur_url:
                     break
+                if "wtsid=rdr_" in cur_url and len(cookies) >= 2:
+                    await asyncio.sleep(0.6)
+                    cookies = await context.cookies()
+                    break
                 await asyncio.sleep(0.1)
 
             names = {c["name"] for c in cookies}
             has_session = "c_user" in names and "xs" in names
             c_user_val = next((str(c.get("value", "")).strip() for c in cookies if c.get("name") == "c_user" and str(c.get("value", "")).strip()), "")
+            detail_url = page.url
+            if not has_session:
+                try:
+                    body_txt = " ".join((await page.inner_text("body")).split())
+                    if body_txt:
+                        detail_url = f"{page.url} | {body_txt[:110]}"
+                except Exception:
+                    pass
             return {
-                "url": page.url,
+                "url": detail_url,
                 "has_session": has_session,
                 "found_uid": c_user_val,
                 "fb_user_id": c_user_val or extract_user_id(cookies, email),
@@ -686,7 +708,7 @@ async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> 
             except Exception:
                 pass
             await context.close()
-            cleanup_chromium_temp_dirs()
+            cleanup_chromium_temp_dirs(task_tmp)
 
 
 def format_ig_cookie_string(cookies: list[dict]) -> str:
@@ -707,8 +729,11 @@ def extract_ig_user_id(cookies: list[dict], fallback_login: str) -> str:
 
 
 async def fetch_ig_cookies(username: str, password: str, headless: bool = True) -> dict:
+    task_tmp = os.path.join(tempfile.gettempdir(), f"ig_ctx_{uuid.uuid4().hex}")
+    os.makedirs(task_tmp, exist_ok=True)
     async with _login_semaphore:
         browser = await get_shared_browser(headless=headless)
+        proxy_cfg = _build_proxy_config()
         context = await browser.new_context(
             user_agent=MOBILE_UA,
             viewport={"width": 384, "height": 832},
@@ -717,6 +742,7 @@ async def fetch_ig_cookies(username: str, password: str, headless: bool = True) 
             has_touch=True,
             locale="en-US",
             service_workers="block",
+            proxy=proxy_cfg,
         )
 
         blocked_substrings = (
@@ -780,7 +806,7 @@ async def fetch_ig_cookies(username: str, password: str, headless: bool = True) 
                 await pass_box.press("Enter")
 
             cookies: list[dict] = []
-            for _ in range(80):
+            for _ in range(60):
                 cookies = await context.cookies()
                 names = {c["name"] for c in cookies}
                 if "sessionid" in names:
@@ -807,7 +833,7 @@ async def fetch_ig_cookies(username: str, password: str, headless: bool = True) 
             except Exception:
                 pass
             await context.close()
-            cleanup_chromium_temp_dirs()
+            cleanup_chromium_temp_dirs(task_tmp)
 
 
 async def send_or_edit_result(
@@ -834,6 +860,25 @@ async def send_or_edit_result(
                 )
             except Exception:
                 await update.effective_message.reply_text(text, reply_markup=MAIN_KEYBOARD)
+
+
+def _classify_failure_reason(url_or_err: str) -> str:
+    low = (url_or_err or "").lower()
+    if not low:
+        return "no_response"
+    if "checkpoint" in low or "two_factor" in low or "challenge" in low:
+        return "checkpoint/2fa"
+    if "recover" in low or "identify" in low:
+        return "account_recovery"
+    if "wtsid=rdr_" in low:
+        return "redirect_bounce_or_auth_reject"
+    if "login_error" in low or "error" in low:
+        return "login_error"
+    if "timeout" in low or "timed out" in low:
+        return "timeout"
+    if "net::" in low or "err_" in low or "connection" in low:
+        return "network_error"
+    return "no_session_cookie"
 
 
 async def _process_single_identifier(
@@ -887,14 +932,15 @@ async def _process_single_identifier(
                 )
                 await send_or_edit_result(status_msg, update, msg, parse_mode="Markdown")
                 return
-            # Stop retrying immediately if user ID was found on this attempt
-            if found_uid_early:
+            # Stop retrying immediately if user ID was found or FB bounced with wtsid/checkpoint/recover
+            cur_low = str(result.get("url") or "").lower()
+            if found_uid_early or any(k in cur_low for k in ("wtsid=rdr_", "/checkpoint", "recover", "two_factor")):
                 break
         except Exception as exc:
             last_result = {"url": str(exc), "has_session": False, "found_uid": found_uid_early, "fb_user_id": found_uid_early or email, "cookie_string": ""}
 
         if attempt < MAX_LOGIN_ATTEMPTS:
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(1.5)
 
     # Save failed identifier in user_data for reference
     try:
@@ -902,10 +948,19 @@ async def _process_single_identifier(
     except Exception:
         failed_list = None
     _ = failed_list, context_failed_list
+    reason = _classify_failure_reason(str(last_result.get("url") or ""))
+    uid_line = f"\nDetected UID: {_md_code(found_uid_early)}" if found_uid_early else ""
+    url_val = str(last_result.get("url") or "").strip()
+    url_line = f"\nFinal URL/Detail: {_md_code(url_val[:180])}" if url_val else ""
     await send_or_edit_result(
         status_msg,
         update,
-        f"We could not find cookie for this phone number ({email}), please retry after a while.",
+        (
+            f"We could not find cookie for this phone number ({email}), please retry after a while.\n"
+            f"Reason: `{reason}` (attempts: {MAX_LOGIN_ATTEMPTS})"
+            f"{uid_line}{url_line}"
+        ),
+        parse_mode="Markdown",
     )
 
 
@@ -917,25 +972,72 @@ async def run_and_save_cookies(
     platform: str = "fb",
 ) -> None:
     platform_norm = (platform or "fb").strip().lower()
+    label = "IG" if platform_norm == "ig" else "FB"
     identifiers = parse_login_identifiers(email) or [email.strip()]
     failed_store: list[dict[str, str]] = context.user_data.setdefault("failed_logins", [])
+    seen_failed = {(f.get("platform"), f.get("identifier")) for f in failed_store if isinstance(f, dict)}
+    failed_lock = asyncio.Lock()
+    batch_sem = asyncio.Semaphore(MAX_BATCH_CONCURRENCY)
+    succeeded: list[str] = []
+    failed: list[str] = []
+    stats_lock = asyncio.Lock()
 
-    for ident in identifiers:
-        before_len = len(failed_store)
-        await _process_single_identifier(update, ident, password, platform_norm)
-        # Track failed item if not saved
-        try:
+    async def _worker(ident: str) -> None:
+        async with batch_sem:
+            before_accounts = set()
             tg_user_id = update.effective_user.id if update.effective_user else 0
-            accounts = await list_cookie_accounts(tg_user_id)
-            matched = any(
-                (a.get("platform") or "fb").lower() == platform_norm
-                and (str(a.get("fb_user_id") or "") == ident or ident in str(a.get("cookie_string") or ""))
-                for a in accounts
-            )
-            if not matched and len(failed_store) == before_len:
-                failed_store.append({"platform": platform_norm, "identifier": ident})
-        except Exception:
-            pass
+            try:
+                existing = await list_cookie_accounts(tg_user_id)
+                before_accounts = {
+                    (str(a.get("platform") or "fb").lower(), str(a.get("fb_user_id") or ""))
+                    for a in existing
+                }
+            except Exception:
+                pass
+
+            await _process_single_identifier(update, ident, password, platform_norm)
+
+            saved_ok = False
+            try:
+                after = await list_cookie_accounts(tg_user_id)
+                after_pairs = {
+                    (str(a.get("platform") or "fb").lower(), str(a.get("fb_user_id") or ""))
+                    for a in after
+                }
+                new_pairs = after_pairs - before_accounts
+                saved_ok = bool(new_pairs) or any(
+                    (a.get("platform") or "fb").lower() == platform_norm
+                    and (str(a.get("fb_user_id") or "") == ident or ident in str(a.get("cookie_string") or ""))
+                    for a in after
+                )
+            except Exception:
+                saved_ok = False
+
+            async with stats_lock:
+                if saved_ok:
+                    succeeded.append(ident)
+                else:
+                    failed.append(ident)
+                    async with failed_lock:
+                        key = (platform_norm, ident)
+                        if key not in seen_failed:
+                            seen_failed.add(key)
+                            failed_store.append({"platform": platform_norm, "identifier": ident})
+
+    await asyncio.gather(*(_worker(ident) for ident in identifiers), return_exceptions=True)
+
+    if len(identifiers) > 1 and update.effective_message:
+        summary_lines = [
+            f"Batch complete ({label}) - {len(succeeded)}/{len(identifiers)} saved",
+        ]
+        if failed:
+            summary_lines.append("Failed / retry later: " + ", ".join(failed[:15]))
+            if len(failed) > 15:
+                summary_lines.append(f"...and {len(failed) - 15} more")
+        await update.effective_message.reply_text(
+            "\n".join(summary_lines),
+            reply_markup=EXTRACT_KEYBOARD,
+        )
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1146,11 +1248,20 @@ async def receive_login(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         asyncio.create_task(run_and_save_cookies(update, context, email=text, password=saved_pw, platform=platform))
         return ASK_LOGIN
 
-    context.user_data["pending_login"] = text
-    await update.message.reply_text(
-        "Now enter your Password:",
-        reply_markup=EXTRACT_KEYBOARD,
-    )
+    existing_pending = context.user_data.get("pending_login", "").strip()
+    if existing_pending:
+        merged_items = parse_login_identifiers(existing_pending + "\n" + text)
+        context.user_data["pending_login"] = "\n".join(merged_items) if merged_items else text
+        await update.message.reply_text(
+            f"Added to pending queue ({len(merged_items)} items). Enter your Password to run them:",
+            reply_markup=EXTRACT_KEYBOARD,
+        )
+    else:
+        context.user_data["pending_login"] = text
+        await update.message.reply_text(
+            "Now enter your Password:",
+            reply_markup=EXTRACT_KEYBOARD,
+        )
     return ASK_PASSWORD
 
 
@@ -1255,7 +1366,7 @@ def main() -> None:
         ],
         states={
             ASK_PLATFORM: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_platform)],
-            ASK_LOGIN: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_login)],
+            ASK_LOGIN: [MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, receive_login)],
             ASK_PASSWORD: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_password)],
             ASK_NEW_SAVED_PW: [MessageHandler(filters.TEXT & ~filters.COMMAND, receive_new_saved_password)],
         },
