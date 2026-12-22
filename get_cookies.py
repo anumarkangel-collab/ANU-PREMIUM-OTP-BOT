@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import os
+import re
 import tempfile
 import shutil
 import threading
@@ -31,15 +32,18 @@ KEEP_ALIVE_HOST = os.getenv("KEEP_ALIVE_HOST", "0.0.0.0").strip()
 KEEP_ALIVE_PORT = int(os.getenv("PORT", os.getenv("KEEP_ALIVE_PORT", "8080")))
 MAX_CONCURRENT_LOGINS = int(os.getenv("MAX_CONCURRENT_LOGINS", "2"))
 
-BTN_GET_KEYBOARD = "Get Cookie 🥘"
-BTN_GET_FILE = "Get File 💾"
-BTN_SAVE_PASSWORD = "Save Password 🔑"
+BTN_GET_KEYBOARD = "Get Keyboard"
+BTN_GET_FILE = "Get File"
+BTN_SAVE_PASSWORD = "Save Password"
 BTN_USE_SAVED_PW = "Use Saved Password"
-BTN_CLEAR_PW = "Clear Saved Password ❌"
+BTN_CLEAR_PW = "Clear Saved Password"
 
-BTN_PLATFORM_FB = "FB 🟦"
-BTN_PLATFORM_IG = "IG 🟥"
+BTN_PLATFORM_FB = "FB"
+BTN_PLATFORM_IG = "IG"
+BTN_MAIN_MENU = "Main Menu"
+BTN_SWITCH_PLATFORM = "Switch Platform"
 BTN_CANCEL = "Cancel"
+MAX_LOGIN_ATTEMPTS = int(os.getenv("MAX_LOGIN_ATTEMPTS", "4"))
 
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
     [
@@ -52,10 +56,18 @@ MAIN_KEYBOARD = ReplyKeyboardMarkup(
 PLATFORM_KEYBOARD = ReplyKeyboardMarkup(
     [
         [BTN_PLATFORM_FB, BTN_PLATFORM_IG],
-        [BTN_CANCEL],
+        [BTN_MAIN_MENU],
     ],
     resize_keyboard=True,
     one_time_keyboard=True,
+)
+
+EXTRACT_KEYBOARD = ReplyKeyboardMarkup(
+    [
+        [BTN_SWITCH_PLATFORM, BTN_MAIN_MENU],
+        [BTN_GET_FILE],
+    ],
+    resize_keyboard=True,
 )
 
 ASK_PLATFORM, ASK_LOGIN, ASK_PASSWORD, ASK_NEW_SAVED_PW = range(4)
@@ -74,6 +86,43 @@ _browser: Browser | None = None
 _browser_lock = asyncio.Lock()
 _login_semaphore = asyncio.Semaphore(MAX_CONCURRENT_LOGINS)
 _user_export_locks: dict[int, asyncio.Lock] = {}
+
+
+def parse_login_identifiers(raw_text: str) -> list[str]:
+    """Extract phone numbers / emails / UIDs from forwarded notes (ignores titles/headers/labels)."""
+    items: list[str] = []
+    seen: set[str] = set()
+    ignore_prefixes = (
+        "title:", "note:", "notes:", "header:", "subject:", "forwarded",
+        "list:", "numbers:", "phones:", "accounts:", "fb:", "ig:",
+    )
+    for line in (raw_text or "").splitlines():
+        cleaned = line.strip()
+        if not cleaned:
+            continue
+        low = cleaned.lower()
+        if any(low.startswith(p) for p in ignore_prefixes):
+            continue
+        # Strip common bullet/numbering prefixes like "1. ", "- ", "* "
+        cleaned = re.sub(r"^\s*(?:[-*•]+|\d+[.)])\s*", "", cleaned).strip()
+        if not cleaned:
+            continue
+        parts = re.split(r"[;,\s]+", cleaned)
+        for part in parts:
+            token = part.strip().strip("`").strip("()[]{}").strip()
+            if not token:
+                continue
+            # Keep emails, phone numbers (+digits or 6+ digits), or numeric UIDs
+            is_email = "@" in token and "." in token
+            digits_only = re.sub(r"\D", "", token)
+            is_phone_or_uid = len(digits_only) >= 6 and re.fullmatch(r"[+\d\-().]+", token) is not None
+            if not (is_email or is_phone_or_uid):
+                continue
+            norm = digits_only if (is_phone_or_uid and not is_email) else token
+            if norm not in seen:
+                seen.add(norm)
+                items.append(token)
+    return items
 
 
 def _get_user_export_lock(tg_user_id: int) -> asyncio.Lock:
@@ -622,10 +671,12 @@ async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> 
 
             names = {c["name"] for c in cookies}
             has_session = "c_user" in names and "xs" in names
+            c_user_val = next((str(c.get("value", "")).strip() for c in cookies if c.get("name") == "c_user" and str(c.get("value", "")).strip()), "")
             return {
                 "url": page.url,
                 "has_session": has_session,
-                "fb_user_id": extract_user_id(cookies, email),
+                "found_uid": c_user_val,
+                "fb_user_id": c_user_val or extract_user_id(cookies, email),
                 "cookie_string": format_cookie_string(cookies) if has_session else "",
             }
         finally:
@@ -741,10 +792,12 @@ async def fetch_ig_cookies(username: str, password: str, headless: bool = True) 
 
             names = {c["name"] for c in cookies}
             has_session = "sessionid" in names
+            ds_uid_val = next((str(c.get("value", "")).strip() for c in cookies if c.get("name") == "ds_user_id" and str(c.get("value", "")).strip()), "")
             return {
                 "url": page.url,
                 "has_session": has_session,
-                "fb_user_id": extract_ig_user_id(cookies, username),
+                "found_uid": ds_uid_val,
+                "fb_user_id": ds_uid_val or extract_ig_user_id(cookies, username),
                 "cookie_string": format_ig_cookie_string(cookies) if has_session else "",
             }
         finally:
@@ -783,6 +836,79 @@ async def send_or_edit_result(
                 await update.effective_message.reply_text(text, reply_markup=MAIN_KEYBOARD)
 
 
+async def _process_single_identifier(
+    update: Update,
+    email: str,
+    password: str,
+    platform_norm: str,
+) -> None:
+    label = "IG" if platform_norm == "ig" else "FB"
+    failed_list = context_failed_list = None
+    status_msg = await update.effective_message.reply_text(
+        f"Logging in ({label}) for {email} (attempt 1/{MAX_LOGIN_ATTEMPTS})...",
+        reply_markup=EXTRACT_KEYBOARD,
+    )
+
+    last_result: dict[str, Any] = {"url": "", "has_session": False, "found_uid": "", "fb_user_id": email, "cookie_string": ""}
+    found_uid_early = ""
+
+    for attempt in range(1, MAX_LOGIN_ATTEMPTS + 1):
+        if attempt > 1:
+            try:
+                await status_msg.edit_text(
+                    f"Retrying ({label}) for {email} (attempt {attempt}/{MAX_LOGIN_ATTEMPTS})...",
+                )
+            except Exception:
+                pass
+        try:
+            if platform_norm == "ig":
+                result = await fetch_ig_cookies(username=email, password=password, headless=True)
+            else:
+                result = await fetch_fb_cookies(email=email, password=password, headless=True)
+            last_result = result
+            if result.get("found_uid"):
+                found_uid_early = str(result["found_uid"]).strip()
+            if result.get("has_session") and result.get("cookie_string"):
+                tg_user_id = update.effective_user.id if update.effective_user else 0
+                total_in_file = await upsert_cookie_account(
+                    tg_user_id=tg_user_id,
+                    fb_user_id=found_uid_early or result["fb_user_id"],
+                    password=password,
+                    cookie_string=result["cookie_string"],
+                    platform=platform_norm,
+                )
+                uid_md = _md_code(found_uid_early or result["fb_user_id"])
+                cookie_md = _md_code(result["cookie_string"])
+                msg = (
+                    f"Logged in ({label}) & saved to Supabase\n"
+                    f"Total IDs in file: {total_in_file}\n"
+                    f"User ID: {uid_md}\n\n"
+                    f"Full Cookie:\n{cookie_md}"
+                )
+                await send_or_edit_result(status_msg, update, msg, parse_mode="Markdown")
+                return
+            # Stop retrying immediately if user ID was found on this attempt
+            if found_uid_early:
+                break
+        except Exception as exc:
+            last_result = {"url": str(exc), "has_session": False, "found_uid": found_uid_early, "fb_user_id": found_uid_early or email, "cookie_string": ""}
+
+        if attempt < MAX_LOGIN_ATTEMPTS:
+            await asyncio.sleep(1.0)
+
+    # Save failed identifier in user_data for reference
+    try:
+        failed_list = getattr(update, "_failed_cache", None)
+    except Exception:
+        failed_list = None
+    _ = failed_list, context_failed_list
+    await send_or_edit_result(
+        status_msg,
+        update,
+        f"We could not find cookie for this phone number ({email}), please retry after a while.",
+    )
+
+
 async def run_and_save_cookies(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -791,44 +917,25 @@ async def run_and_save_cookies(
     platform: str = "fb",
 ) -> None:
     platform_norm = (platform or "fb").strip().lower()
-    label = "IG" if platform_norm == "ig" else "FB"
-    status_msg = await update.effective_message.reply_text(
-        f"Logging in ({label}) and extracting cookies...",
-        reply_markup=MAIN_KEYBOARD,
-    )
+    identifiers = parse_login_identifiers(email) or [email.strip()]
+    failed_store: list[dict[str, str]] = context.user_data.setdefault("failed_logins", [])
 
-    try:
-        if platform_norm == "ig":
-            result = await fetch_ig_cookies(username=email, password=password, headless=True)
-            missing_msg = "Session cookie (sessionid) was not found."
-        else:
-            result = await fetch_fb_cookies(email=email, password=password, headless=True)
-            missing_msg = "Session cookies (c_user & xs) were not found."
-
-        if result["has_session"] and result["cookie_string"]:
+    for ident in identifiers:
+        before_len = len(failed_store)
+        await _process_single_identifier(update, ident, password, platform_norm)
+        # Track failed item if not saved
+        try:
             tg_user_id = update.effective_user.id if update.effective_user else 0
-            total_in_file = await upsert_cookie_account(
-                tg_user_id=tg_user_id,
-                fb_user_id=result["fb_user_id"],
-                password=password,
-                cookie_string=result["cookie_string"],
-                platform=platform_norm,
+            accounts = await list_cookie_accounts(tg_user_id)
+            matched = any(
+                (a.get("platform") or "fb").lower() == platform_norm
+                and (str(a.get("fb_user_id") or "") == ident or ident in str(a.get("cookie_string") or ""))
+                for a in accounts
             )
-            uid_md = _md_code(result["fb_user_id"])
-            cookie_md = _md_code(result["cookie_string"])
-            msg = (
-                f"Logged in ({label}) & saved to Supabase\n"
-                f"Total IDs in file: {total_in_file}\n"
-                f"User ID: {uid_md}\n\n"
-                f"Full Cookie:\n{cookie_md}"
-            )
-            await send_or_edit_result(status_msg, update, msg, parse_mode="Markdown")
-        else:
-            url_md = _md_code(result["url"])
-            msg = f"{missing_msg}\nURL: {url_md}"
-            await send_or_edit_result(status_msg, update, msg, parse_mode="Markdown")
-    except Exception as exc:
-        await send_or_edit_result(status_msg, update, f"Error: {exc}")
+            if not matched and len(failed_store) == before_len:
+                failed_store.append({"platform": platform_norm, "identifier": ident})
+        except Exception:
+            pass
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -881,12 +988,15 @@ async def receive_platform(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         )
         return ASK_PLATFORM
 
+    label = "IG" if context.user_data["pending_platform"] == "ig" else "FB"
     prompt = (
-        "Enter your IG username / email / phone:"
+        f"{label} mode active. Forward your note or send IG username / email / phone "
+        f"(one by one or one per line), or tap {BTN_SWITCH_PLATFORM} / {BTN_MAIN_MENU}:"
         if context.user_data["pending_platform"] == "ig"
-        else "Enter your Phone number / Email / UID:"
+        else f"{label} mode active. Forward your note or send Phone number / Email / UID "
+        f"(one by one or one per line), or tap {BTN_SWITCH_PLATFORM} / {BTN_MAIN_MENU}:"
     )
-    await update.message.reply_text(prompt, reply_markup=MAIN_KEYBOARD)
+    await update.message.reply_text(prompt, reply_markup=EXTRACT_KEYBOARD)
     return ASK_LOGIN
 
 
@@ -1000,33 +1110,46 @@ async def send_excel_file(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 async def receive_login(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    if not update.message or not update.message.text or not update.effective_user:
+    if not update.message or not update.effective_user:
         return ASK_LOGIN
 
-    text = update.message.text.strip()
+    raw_text = (update.message.text or update.message.caption or "").strip()
+    if not raw_text:
+        return ASK_LOGIN
+
+    text = raw_text
+    if text == BTN_MAIN_MENU:
+        return await cancel_command(update, context)
+    if text == BTN_SWITCH_PLATFORM:
+        await update.message.reply_text("Choose platform:", reply_markup=PLATFORM_KEYBOARD)
+        return ASK_PLATFORM
+    if text == BTN_GET_FILE:
+        await send_excel_file(update, context)
+        return ASK_LOGIN
     if text == BTN_GET_KEYBOARD:
         return await begin_cookie_flow(update, context)
     if text == BTN_SAVE_PASSWORD:
         return await begin_save_password_flow(update, context)
+
+    platform = context.user_data.get("pending_platform", "fb")
 
     try:
         saved_pw = await get_saved_password(update.effective_user.id)
     except Exception as exc:
         await update.message.reply_text(
             f"Supabase lookup error: {exc}",
-            reply_markup=MAIN_KEYBOARD,
+            reply_markup=EXTRACT_KEYBOARD,
         )
-        return ConversationHandler.END
+        return ASK_LOGIN
 
     if saved_pw:
-        platform = context.user_data.pop("pending_platform", "fb")
         asyncio.create_task(run_and_save_cookies(update, context, email=text, password=saved_pw, platform=platform))
-        return ConversationHandler.END
+        return ASK_LOGIN
 
     context.user_data["pending_login"] = text
     await update.message.reply_text(
         "Now enter your Password:",
-        reply_markup=MAIN_KEYBOARD,
+        reply_markup=EXTRACT_KEYBOARD,
     )
     return ASK_PASSWORD
 
@@ -1061,9 +1184,9 @@ async def receive_password(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     else:
         password = raw_input
 
-    platform = context.user_data.pop("pending_platform", "fb")
+    platform = context.user_data.get("pending_platform", "fb")
     asyncio.create_task(run_and_save_cookies(update, context, email=email, password=password, platform=platform))
-    return ConversationHandler.END
+    return ASK_LOGIN
 
 
 async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
