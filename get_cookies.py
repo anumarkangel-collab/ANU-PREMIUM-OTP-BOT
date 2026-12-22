@@ -89,21 +89,38 @@ _user_export_locks: dict[int, asyncio.Lock] = {}
 
 
 def parse_login_identifiers(raw_text: str) -> list[str]:
-    """Extract one or more phone numbers / emails / UIDs from single or multi-line messages."""
+    """Extract phone numbers / emails / UIDs from forwarded notes (ignores titles/headers/labels)."""
     items: list[str] = []
     seen: set[str] = set()
+    ignore_prefixes = (
+        "title:", "note:", "notes:", "header:", "subject:", "forwarded",
+        "list:", "numbers:", "phones:", "accounts:", "fb:", "ig:",
+    )
     for line in (raw_text or "").splitlines():
         cleaned = line.strip()
         if not cleaned:
             continue
-        # Split comma/semicolon-separated tokens if present, while preserving phone numbers
-        parts = re.split(r"[;,]+", cleaned)
+        low = cleaned.lower()
+        if any(low.startswith(p) for p in ignore_prefixes):
+            continue
+        # Strip common bullet/numbering prefixes like "1. ", "- ", "* "
+        cleaned = re.sub(r"^\s*(?:[-*•]+|\d+[.)])\s*", "", cleaned).strip()
+        if not cleaned:
+            continue
+        parts = re.split(r"[;,\s]+", cleaned)
         for part in parts:
-            token = part.strip().strip("`").strip()
+            token = part.strip().strip("`").strip("()[]{}").strip()
             if not token:
                 continue
-            if token not in seen:
-                seen.add(token)
+            # Keep emails, phone numbers (+digits or 6+ digits), or numeric UIDs
+            is_email = "@" in token and "." in token
+            digits_only = re.sub(r"\D", "", token)
+            is_phone_or_uid = len(digits_only) >= 6 and re.fullmatch(r"[+\d\-().]+", token) is not None
+            if not (is_email or is_phone_or_uid):
+                continue
+            norm = digits_only if (is_phone_or_uid and not is_email) else token
+            if norm not in seen:
+                seen.add(norm)
                 items.append(token)
     return items
 
@@ -973,11 +990,11 @@ async def receive_platform(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     label = "IG" if context.user_data["pending_platform"] == "ig" else "FB"
     prompt = (
-        f"{label} mode active. Send IG username / email / phone (one by one or one per line), "
-        f"or tap {BTN_SWITCH_PLATFORM} / {BTN_MAIN_MENU}:"
+        f"{label} mode active. Forward your note or send IG username / email / phone "
+        f"(one by one or one per line), or tap {BTN_SWITCH_PLATFORM} / {BTN_MAIN_MENU}:"
         if context.user_data["pending_platform"] == "ig"
-        else f"{label} mode active. Send Phone number / Email / UID (one by one or one per line), "
-        f"or tap {BTN_SWITCH_PLATFORM} / {BTN_MAIN_MENU}:"
+        else f"{label} mode active. Forward your note or send Phone number / Email / UID "
+        f"(one by one or one per line), or tap {BTN_SWITCH_PLATFORM} / {BTN_MAIN_MENU}:"
     )
     await update.message.reply_text(prompt, reply_markup=EXTRACT_KEYBOARD)
     return ASK_LOGIN
@@ -1093,10 +1110,14 @@ async def send_excel_file(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 async def receive_login(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    if not update.message or not update.message.text or not update.effective_user:
+    if not update.message or not update.effective_user:
         return ASK_LOGIN
 
-    text = update.message.text.strip()
+    raw_text = (update.message.text or update.message.caption or "").strip()
+    if not raw_text:
+        return ASK_LOGIN
+
+    text = raw_text
     if text == BTN_MAIN_MENU:
         return await cancel_command(update, context)
     if text == BTN_SWITCH_PLATFORM:
