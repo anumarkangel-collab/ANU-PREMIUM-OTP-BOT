@@ -110,7 +110,7 @@ _playwright: Playwright | None = None
 _browser: Browser | None = None
 _browser_lock = asyncio.Lock()
 _login_semaphore = asyncio.Semaphore(MAX_CONCURRENT_LOGINS)
-_batch_semaphore = asyncio.Semaphore(int(os.getenv('MAX_BATCH_CONCURRENCY', '4')))
+_batch_semaphore = asyncio.Semaphore(int(os.getenv('MAX_BATCH_CONCURRENCY', '2')))
 _user_export_locks: dict[int, asyncio.Lock] = {}
 
 
@@ -498,7 +498,15 @@ async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> 
         page.set_default_timeout(5000)
 
         try:
-            await page.goto("https://m.facebook.com/", wait_until="domcontentloaded", timeout=12000)
+            goto_timeout = int(os.getenv("FB_GOTO_TIMEOUT_MS", "20000"))
+            for _goto_try in range(2):
+                try:
+                    await page.goto("https://m.facebook.com/", wait_until="domcontentloaded", timeout=goto_timeout)
+                    break
+                except PlaywrightTimeoutError:
+                    if _goto_try == 1:
+                        raise
+                    await asyncio.sleep(1.5)
 
             banner_btn = page.locator(
                 "button[data-cookiebanner='accept_button'], "
@@ -659,8 +667,10 @@ async def run_bulk_cookies(
     succeeded = 0
     lock = asyncio.Lock()
 
-    async def _one(ident: str) -> None:
+    async def _one(idx: int, ident: str) -> None:
         nonlocal succeeded
+        if idx > 0:
+            await asyncio.sleep(min(idx * 0.8, 3.0))
         async with _batch_semaphore:
             ok = await run_and_save_cookies(update, context, email=ident, password=password, return_to_menu=False)
             async with lock:
@@ -669,7 +679,7 @@ async def run_bulk_cookies(
                 else:
                     failed.append(ident)
 
-    await asyncio.gather(*(_one(i) for i in identifiers), return_exceptions=True)
+    await asyncio.gather(*(_one(idx, i) for idx, i in enumerate(identifiers)), return_exceptions=True)
 
     context.user_data["last_failed_logins"] = list(dict.fromkeys(failed))
     summary = [f"Done: {succeeded}/{total} saved to Supabase."]
