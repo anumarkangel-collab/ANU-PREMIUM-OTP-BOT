@@ -398,6 +398,38 @@ async def _dismiss_modal_if_present(page, timeout_ms: int = 800) -> None:
                 pass
 
 
+def _candidate_login_values(login_value: str) -> list[str]:
+    val = login_value.strip()
+    candidates = [val]
+    if val.startswith("+") and val[1:].isdigit():
+        # Zambia +260 -> 0XXXXXXXXX fallback (and keep +260...)
+        if val.startswith("+260") and len(val) > 4:
+            local_zm = "0" + val[4:]
+            if local_zm not in candidates:
+                candidates.append(local_zm)
+    return candidates
+
+
+async def _wait_for_session_or_settlement(context, page, max_seconds: float = 9.0) -> tuple[list[dict], bool]:
+    cookies: list[dict] = []
+    steps = max(1, int(max_seconds / 0.25))
+    for i in range(steps):
+        cookies = await context.cookies()
+        names = {c["name"] for c in cookies}
+        if "c_user" in names and "xs" in names:
+            return cookies, True
+        # Give initial redirect a moment before breaking on login page
+        if i > 12 and ("/login" in page.url or "wtsid=" in page.url):
+            try:
+                await page.wait_for_load_state("networkidle", timeout=600)
+            except Exception:
+                pass
+        await asyncio.sleep(0.25)
+    cookies = await context.cookies()
+    names = {c["name"] for c in cookies}
+    return cookies, ("c_user" in names and "xs" in names)
+
+
 async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> dict:
     async with _login_semaphore:
         browser = await get_shared_browser(headless=headless)
@@ -416,7 +448,6 @@ async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> 
             "googletagmanager",
             "doubleclick",
             "fbevents",
-            "pixel",
             "analytics",
             "logging",
             "/tr/",
@@ -425,7 +456,7 @@ async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> 
 
         async def route_handler(route):
             req = route.request
-            if req.resource_type in {"image", "media", "font", "stylesheet"}:
+            if req.resource_type in {"image", "media", "font"}:
                 await route.abort()
                 return
             url_lower = req.url.lower()
@@ -436,72 +467,89 @@ async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> 
 
         await context.route("**/*", route_handler)
         page = await context.new_page()
-        page.set_default_timeout(5000)
+        page.set_default_timeout(7000)
 
         try:
-            await page.goto("https://m.facebook.com/", wait_until="domcontentloaded", timeout=12000)
-
-            banner_btn = page.locator(
-                "button[data-cookiebanner='accept_button'], "
-                "button:has-text('Allow all cookies'), "
-                "button:has-text('Accept All')"
-            ).first
-            try:
-                if await banner_btn.is_visible(timeout=200):
-                    await banner_btn.click(timeout=900)
-            except PlaywrightTimeoutError:
-                pass
-
-            await _dismiss_modal_if_present(page)
-
-            email_box = page.locator(
-                "input[name='email'], input#m_login_email, input[aria-label*='Mobile number' i]"
-            ).filter(has_not=page.locator("[role='dialog'] input")).first
-            pass_box = page.locator(
-                "input[name='pass'], input#m_login_password, input[type='password']"
-            ).filter(has_not=page.locator("[role='dialog'] input")).first
-
-            await email_box.wait_for(state="visible", timeout=6000)
-            await email_box.fill(email)
-            await pass_box.fill(password)
-
-            await _dismiss_modal_if_present(page)
-
-            login_btn = page.locator(
-                "button:has-text('Log in'), "
-                "div[role='button']:has-text('Log in'), "
-                "input[type='submit'][value*='Log in' i], "
-                "button[name='login']"
-            ).filter(
-                has_not=page.locator('img[src^="data:image/gif"]')
-            ).filter(
-                has_not=page.locator("[role='dialog'] [role='button'], [role='dialog'] button")
-            ).first
-
-            await login_btn.wait_for(state="visible", timeout=6000)
-            await login_btn.scroll_into_view_if_needed(timeout=2000)
-            await _dismiss_modal_if_present(page)
-            try:
-                await login_btn.click(timeout=3500)
-            except PlaywrightTimeoutError:
-                await _dismiss_modal_if_present(page)
-                try:
-                    await login_btn.click(timeout=2500)
-                except Exception:
-                    await pass_box.press("Enter")
-
+            candidates = _candidate_login_values(email)
+            last_url = ""
             cookies: list[dict] = []
-            for _ in range(60):
-                cookies = await context.cookies()
-                names = {c["name"] for c in cookies}
-                if "c_user" in names and "xs" in names:
-                    break
-                await asyncio.sleep(0.1)
+            has_session = False
 
-            names = {c["name"] for c in cookies}
-            has_session = "c_user" in names and "xs" in names
+            for attempt_idx, login_candidate in enumerate(candidates):
+                target_url = "https://m.facebook.com/login.php" if attempt_idx > 0 else "https://m.facebook.com/"
+                await page.goto(target_url, wait_until="domcontentloaded", timeout=15000)
+
+                banner_btn = page.locator(
+                    "button[data-cookiebanner='accept_button'], "
+                    "button:has-text('Allow all cookies'), "
+                    "button:has-text('Accept All'), "
+                    "button:has-text('Decline optional cookies')"
+                ).first
+                try:
+                    if await banner_btn.is_visible(timeout=400):
+                        await banner_btn.click(timeout=1200)
+                except PlaywrightTimeoutError:
+                    pass
+
+                await _dismiss_modal_if_present(page)
+
+                email_box = page.locator(
+                    "input[name='email'], input#m_login_email, input[type='text'][name*='email' i], "
+                    "input[autocomplete='username'], input[aria-label*='Mobile' i], input[aria-label*='Email' i]"
+                ).filter(has_not=page.locator("[role='dialog'] input")).first
+                pass_box = page.locator(
+                    "input[name='pass'], input#m_login_password, input[type='password']"
+                ).filter(has_not=page.locator("[role='dialog'] input")).first
+
+                await email_box.wait_for(state="visible", timeout=8000)
+                await email_box.click(timeout=2000)
+                await email_box.fill("")
+                await email_box.type(login_candidate, delay=25)
+
+                await pass_box.wait_for(state="visible", timeout=5000)
+                await pass_box.click(timeout=2000)
+                await pass_box.fill("")
+                await pass_box.type(password, delay=25)
+
+                await _dismiss_modal_if_present(page)
+
+                login_btn = page.locator(
+                    "button[name='login'], "
+                    "button[type='submit'], "
+                    "input[type='submit'], "
+                    "button:has-text('Log in'), "
+                    "div[role='button']:has-text('Log in')"
+                ).filter(
+                    has_not=page.locator("[role='dialog'] [role='button'], [role='dialog'] button")
+                ).first
+
+                submitted = False
+                try:
+                    if await login_btn.count() > 0:
+                        await login_btn.first.scroll_into_view_if_needed(timeout=2500)
+                        await login_btn.first.click(timeout=4000)
+                        submitted = True
+                except Exception:
+                    submitted = False
+
+                if not submitted:
+                    try:
+                        await pass_box.press("Enter")
+                    except Exception:
+                        pass
+
+                cookies, has_session = await _wait_for_session_or_settlement(context, page, max_seconds=9.0)
+                last_url = page.url
+                if has_session:
+                    break
+
+                # If Facebook redirected to checkpoint / 2FA / login error, don't keep retrying blindly
+                lower_url = last_url.lower()
+                if any(k in lower_url for k in ("checkpoint", "two_step", "recover", "auth_platform")):
+                    break
+
             return {
-                "url": page.url,
+                "url": last_url,
                 "has_session": has_session,
                 "fb_user_id": extract_user_id(cookies, email),
                 "cookie_string": format_cookie_string(cookies) if has_session else "",
@@ -511,7 +559,6 @@ async def fetch_fb_cookies(email: str, password: str, headless: bool = True) -> 
                 await context.close()
             except Exception:
                 pass
-
 
 async def send_or_edit_result(
     status_msg,
@@ -575,12 +622,12 @@ async def run_and_save_cookies(
             )
             await send_or_edit_result(status_msg, update, msg, parse_mode="Markdown")
         else:
-            url_md = _md_code(result["url"])
             msg = (
                 f"Session cookies (c_user & xs) were not found.\n"
-                f"URL: {url_md}"
+                f"URL: {result['url']}\n"
+                f"Tip: Check if Facebook prompted for 2FA/checkpoint, wrong password, or local phone format."
             )
-            await send_or_edit_result(status_msg, update, msg, parse_mode="Markdown")
+            await send_or_edit_result(status_msg, update, msg, parse_mode=None)
     except Exception as exc:
         await send_or_edit_result(status_msg, update, f"Error: {exc}")
 
